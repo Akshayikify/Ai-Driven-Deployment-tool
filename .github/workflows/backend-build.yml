@@ -1,0 +1,275 @@
+name: Production Backend Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "backend/**"
+      - ".github/workflows/backend-build.yml"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Intentionally publish the v1.1.0 release tag"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: backend-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Run Backend Test Suite (Python 3.11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install pytest pytest-asyncio
+
+      - name: Execute Regression & Security Test Suite
+        env:
+          PYTHONPATH: "backend"
+          ENVIRONMENT: "development"
+        run: |
+          python -m pytest backend/tests/test_k8s_production.py backend/tests/test_ai_providers.py backend/tests/test_readiness.py -v --tb=short
+
+  build-and-smoke-test:
+    name: Build & Smoke Test Production Container
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_RELEASE_TAG: ghcr.io/akshayikify/ai-driven-deployment-tool/backend:v1.1.0
+      IMAGE_COMMIT_TAG: ghcr.io/akshayikify/ai-driven-deployment-tool/backend:v1.1.0-${{ github.sha }}
+      MONGO_URI: mongodb://host.docker.internal:27017/ai_deployment_tool
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'quit(db.adminCommand({ ping: 1 }).ok ? 0 : 1)'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 5s
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Wait for MongoDB readiness
+        env:
+          MONGODB_CONTAINER_ID: ${{ job.services.mongodb.id }}
+        run: |
+          for attempt in $(seq 1 30); do
+            MONGO_STATUS=$(docker inspect --format='{{.State.Health.Status}}' "$MONGODB_CONTAINER_ID" 2>/dev/null || true)
+            if [ "$MONGO_STATUS" = "healthy" ]; then
+              echo "MongoDB service is healthy."
+              exit 0
+            fi
+            if [ "$MONGO_STATUS" = "unhealthy" ]; then
+              echo "MongoDB service became unhealthy."
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "MongoDB service did not become healthy within 60 seconds."
+          exit 1
+
+      - name: Build Production Image
+        id: docker_build
+        uses: docker/build-push-action@v5
+        with:
+          context: backend
+          file: backend/Dockerfile
+          load: true
+          tags: ${{ env.IMAGE_COMMIT_TAG }}
+
+      - name: Container Smoke Test
+        run: |
+          trap 'docker rm -f smoke-test-backend >/dev/null 2>&1 || true' EXIT
+
+          echo "Starting container smoke test with safe production dummy configuration..."
+          # Start container in detached mode with dummy production secrets meeting policy length requirements
+          docker run -d --name smoke-test-backend \
+            -e PORT=8000 \
+            -e ENVIRONMENT=production \
+            -e JWT_SECRET_KEY=smoke-test-dummy-secret-32-chars-long! \
+            -e ADMIN_PASSWORD=SmokeAdminPass123! \
+            -e CLERK_ISSUER=https://trusted.clerk.example.com \
+            -e APPS_BASE_DOMAIN=apps.example.com \
+            -e MONGO_URI="$MONGO_URI" \
+            --add-host=host.docker.internal:host-gateway \
+            -p 8000:8000 \
+            "$IMAGE_COMMIT_TAG"
+
+          echo "Waiting for backend and MongoDB readiness..."
+          READY_STATUS=""
+          for attempt in $(seq 1 15); do
+            READY_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 1 http://localhost:8000/ready || true)
+            if [ "$READY_STATUS" = "200" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 15 ]; then
+              sleep 2
+            fi
+          done
+
+          if [ "$READY_STATUS" != "200" ]; then
+            echo "Error: /ready did not return HTTP 200 after 15 attempts (last status: ${READY_STATUS:-no response})."
+            echo "Container state: $(docker inspect --format='{{.State.Status}}' smoke-test-backend 2>/dev/null || echo unavailable)"
+            exit 1
+          fi
+
+          # 1. Verify container runtime user is non-root
+          CONTAINER_UID=$(docker exec smoke-test-backend id -u)
+          echo "Container runtime UID: $CONTAINER_UID"
+          if [ "$CONTAINER_UID" -eq 0 ]; then
+            echo "Security Error: Container is running as root (UID 0)!"
+            exit 1
+          fi
+
+          # 2. Verify workspace directory permissions
+          docker exec smoke-test-backend test -w /tmp/auto_deploy_workspaces || {
+            echo "Error: /tmp/auto_deploy_workspaces is not writable by appuser"; exit 1;
+          }
+          docker exec smoke-test-backend test -w /tmp/auto_deploy_k8s || {
+            echo "Error: /tmp/auto_deploy_k8s is not writable by appuser"; exit 1;
+          }
+
+          # 3. Verify no kubectl binary exists
+          if docker exec smoke-test-backend which kubectl > /dev/null 2>&1; then
+            echo "Error: kubectl binary unexpectedly found in container"; exit 1;
+          fi
+
+          # 4. Verify no Docker socket access
+          if docker exec smoke-test-backend test -e /var/run/docker.sock; then
+            echo "Error: Docker socket is present in container"; exit 1;
+          fi
+
+          # 5. Confirm readiness still reflects a successful MongoDB ping
+          echo "Confirming /ready endpoint..."
+          READY_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 1 http://localhost:8000/ready || true)
+          echo "HTTP status from /ready: $READY_STATUS"
+          if [ "$READY_STATUS" != "200" ]; then
+            echo "Error: /ready did not return HTTP 200."
+            exit 1
+          fi
+
+          echo "Container smoke test passed successfully."
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Check v1.1.0 release tag
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The manifest check is not atomic; enforce immutable tags in GHCR as well.
+          TOKEN_RESPONSE=$(curl --silent --show-error \
+            --user "$GITHUB_ACTOR:$GITHUB_TOKEN" \
+            --get \
+            --data-urlencode "scope=repository:akshayikify/ai-driven-deployment-tool/backend:pull" \
+            --data-urlencode "service=ghcr.io" \
+            --write-out $'\n%{http_code}' \
+            https://ghcr.io/token) || {
+              echo "Network failure contacting the GHCR token service; refusing release publication."
+              exit 1
+            }
+          TOKEN_STATUS="${TOKEN_RESPONSE##*$'\n'}"
+          TOKEN_BODY="${TOKEN_RESPONSE%$'\n'*}"
+          case "$TOKEN_STATUS" in
+            200) ;;
+            401|403)
+              echo "Authentication failure obtaining a GHCR read token; refusing release publication."
+              exit 1
+              ;;
+            408|429|5??|000)
+              echo "GHCR token service or network failure (HTTP $TOKEN_STATUS); refusing release publication."
+              exit 1
+              ;;
+            *)
+              echo "Unexpected GHCR token service response (HTTP $TOKEN_STATUS); refusing release publication."
+              exit 1
+              ;;
+          esac
+
+          REGISTRY_TOKEN=$(printf '%s' "$TOKEN_BODY" | jq -er '(.token // .access_token) | select(type == "string" and length > 0)') || {
+            echo "Unexpected GHCR token response; refusing release publication."
+            exit 1
+          }
+
+          MANIFEST_STATUS=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --head \
+            --header "Authorization: Bearer $REGISTRY_TOKEN" \
+            --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+            https://ghcr.io/v2/akshayikify/ai-driven-deployment-tool/backend/manifests/v1.1.0) || {
+              echo "Network failure querying the GHCR manifest; refusing release publication."
+              exit 1
+            }
+          case "$MANIFEST_STATUS" in
+            200)
+              echo "Error: $IMAGE_RELEASE_TAG already exists; refusing to overwrite it."
+              exit 1
+              ;;
+            404)
+              echo "GHCR confirmed that the release tag is absent."
+              ;;
+            401|403)
+              echo "Authentication failure querying the GHCR manifest; refusing release publication."
+              exit 1
+              ;;
+            408|429|5??|000)
+              echo "GHCR registry or network failure (HTTP $MANIFEST_STATUS); refusing release publication."
+              exit 1
+              ;;
+            *)
+              echo "Unexpected GHCR manifest response (HTTP $MANIFEST_STATUS); refusing release publication."
+              exit 1
+              ;;
+          esac
+
+      - name: Push Production Image to GHCR
+        run: |
+          docker push "$IMAGE_COMMIT_TAG" | tee /tmp/backend-image-push.txt
+          DIGEST=$(awk '/digest: sha256:/ {print $3}' /tmp/backend-image-push.txt | tail -n 1)
+          if [ -z "$DIGEST" ]; then
+            echo "Error: docker push completed without reporting an image digest."
+            exit 1
+          fi
+          echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
+          echo "### Production Container Image Ready :rocket:" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Image Tag:** \`$IMAGE_COMMIT_TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Image Digest:** \`$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish v1.1.0 release tag
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+        run: |
+          docker tag "$IMAGE_COMMIT_TAG" "$IMAGE_RELEASE_TAG"
+          docker push "$IMAGE_RELEASE_TAG"
+          echo "- **Release Tag:** \`$IMAGE_RELEASE_TAG\` (same tested image digest: \`$DIGEST\`)" >> "$GITHUB_STEP_SUMMARY"
+

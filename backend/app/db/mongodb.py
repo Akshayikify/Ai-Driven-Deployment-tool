@@ -102,22 +102,36 @@ class MongoDB:
             logger.info("Pinging MongoDB...")
             await asyncio.wait_for(self.client.admin.command('ping'), timeout=4.0)
             logger.info("Successfully connected to MongoDB.")
+            # Initialize required collections and indexes (e.g. Svix webhook deduplication)
+            await self.init_db_indexes()
         except asyncio.TimeoutError:
             logger.warning("MongoDB ping timed out (check Atlas IP whitelist / network). Backend will run in degraded mode.")
         except Exception as e:
             logger.error(f"Could not connect to MongoDB: {str(e)}. Backend will run in degraded mode.")
 
     async def close_mongo_connection(self):
-        logger.info("Closing MongoDB connection...")
-        if self.client:
-            self.client.close()
-            logger.info("MongoDB connection closed.")
+        client = self.client
+        if client is None:
+            self.db = None
+            return
 
-    async def verify_connection(self):
+        logger.info("Closing MongoDB connection...")
         try:
-            await self.client.admin.command('ping')
+            client.close()
+        finally:
+            self.client = None
+            self.db = None
+        logger.info("MongoDB connection closed.")
+
+    async def verify_connection(self) -> bool:
+        if self.client is None:
+            return False
+
+        try:
+            await asyncio.wait_for(self.client.admin.command('ping'), timeout=4.0)
             return True
         except Exception:
+            logger.warning("MongoDB readiness ping failed.")
             return False
 
     async def store_user_data(self, user_data: dict):
@@ -324,6 +338,30 @@ class MongoDB:
         except Exception as e:
             logger.error(f"Error getting deployment stats for user {user_id}: {e}")
             return {"success": 0, "failed": 0, "running": 0, "total": 0}
+
+    async def init_db_indexes(self):
+        """
+        Initializes necessary indexes for collections:
+        - processed_webhooks: unique index on svix_id, TTL index on created_at (retention: 24h = 86400s)
+        """
+        if self.db is None:
+            return
+        try:
+            import pymongo
+            # Webhook idempotency indexes
+            await self.db.processed_webhooks.create_index(
+                [("svix_id", pymongo.ASCENDING)],
+                unique=True,
+                name="idx_svix_id_unique"
+            )
+            await self.db.processed_webhooks.create_index(
+                [("created_at", pymongo.ASCENDING)],
+                expireAfterSeconds=86400,
+                name="idx_created_at_ttl"
+            )
+            logger.info("MongoDB indexes verified/created successfully.")
+        except Exception as e:
+            logger.warning(f"Could not initialize MongoDB indexes: {e}")
 
 db = MongoDB()
 
