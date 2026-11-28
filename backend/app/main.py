@@ -35,31 +35,8 @@ app = FastAPI(
     debug=settings.DEBUG
 )
 
-# Configure CORS
-# In production, strictly restrict to explicit trusted origins (e.g. production frontend).
-# Local development origins are permitted only when ENVIRONMENT == "development".
-_trusted_origins = [
-    "https://ai-driven-deployment-tool.vercel.app",
-]
-
-# Add any explicitly configured custom origins
-if isinstance(settings.CORS_ORIGINS, list):
-    _trusted_origins.extend(settings.CORS_ORIGINS)
-elif isinstance(settings.CORS_ORIGINS, str) and settings.CORS_ORIGINS.strip():
-    _trusted_origins.append(settings.CORS_ORIGINS.strip())
-
-if settings.ENVIRONMENT == "development" or settings.DEBUG:
-    _trusted_origins.extend([
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-    ])
-
-# Deduplicate origins while preserving order
-_allowed_origins = list(dict.fromkeys(_trusted_origins))
+# CORS origins are fully merged and validated by Settings before the app starts.
+_allowed_origins = list(settings.CORS_ORIGINS)
 
 app.add_middleware(
     CORSMiddleware,

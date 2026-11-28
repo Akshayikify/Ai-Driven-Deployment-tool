@@ -1,11 +1,13 @@
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Depends, status
 from pydantic import BaseModel, HttpUrl
 from typing import Optional, Dict, Any
+from urllib.parse import urlsplit, urlunsplit
 from app.services.repository import repo_service
 from app.services.analysis import analysis_engine
 from app.services.generator import file_generator
 from app.services.security_scanner import security_scanner
 from app.core.config import settings
+from app.core.security import get_current_user_id, get_optional_user_id, is_trusted_admin
 from loguru import logger
 import os
 import uuid
@@ -24,7 +26,296 @@ class AnalyzeRequest(BaseModel):
     user_id: Optional[str] = None
 
 _USER_GITHUB_TOKEN_CACHE: Dict[str, str] = {}
+_PUBLIC_REQUIRED_STRING_FIELDS = frozenset({"id", "status"})
+_PUBLIC_OPTIONAL_STRING_FIELDS = frozenset({
+    "environment",
+    "commit",
+    "duration",
+    "created_at",
+    "updated_at",
+    "current_message",
+    "language",
+    "estimated_duration",
+    "failure_category",
+    "deployment_url",
+    "pod_name",
+    "ghcr_image",
+    "repo_name",
+})
+_PUBLIC_SEVERITIES = frozenset({"CRITICAL", "HIGH", "MEDIUM", "LOW"})
+_PUBLIC_SECURITY_FINDING_FIELDS = frozenset({
+    "severity",
+    "rule_id",
+    "description",
+    "file_path",
+    "line_number",
+    "redacted_snippet",
+    "recommendation",
+})
+_PUBLIC_SECURITY_REPORT_FIELDS = frozenset({
+    "scanned_files",
+    "scan_duration_ms",
+    "findings",
+    "severity_counts",
+    "is_clean",
+    "blocked",
+    "summary",
+})
+_PUBLIC_AUTO_FIX_ACTIONS = frozenset({"create_file", "modify_file"})
 
+
+def _serialize_task_step(value: Any) -> Optional[dict]:
+    if not isinstance(value, dict):
+        return None
+
+    fields = {
+        "id": str,
+        "title": str,
+        "description": str,
+        "status": str,
+    }
+    result = {}
+    for key, expected_type in fields.items():
+        if key in value:
+            if not isinstance(value[key], expected_type):
+                return None
+            result[key] = value[key]
+
+    if "timestamp" in value:
+        timestamp = value["timestamp"]
+        if timestamp is not None and not isinstance(timestamp, str):
+            return None
+        result["timestamp"] = timestamp
+    return result or None
+
+
+def _serialize_security_finding(value: Any) -> Optional[dict]:
+    if not isinstance(value, dict):
+        return None
+
+    required_string_fields = _PUBLIC_SECURITY_FINDING_FIELDS - {
+        "severity",
+        "line_number",
+    }
+    if any(
+        not isinstance(value.get(field), str)
+        for field in required_string_fields
+    ):
+        return None
+    severity = value.get("severity")
+    if not isinstance(severity, str) or severity not in _PUBLIC_SEVERITIES:
+        return None
+    line_number = value.get("line_number")
+    if type(line_number) is not int or line_number < 0:
+        return None
+
+    return {
+        field: value[field]
+        for field in _PUBLIC_SECURITY_FINDING_FIELDS
+    }
+
+
+def _serialize_security_report(value: Any) -> Optional[dict]:
+    if not isinstance(value, dict):
+        return None
+
+    if not _PUBLIC_SECURITY_REPORT_FIELDS.issubset(value):
+        return None
+
+    scanned_files = value.get("scanned_files")
+    scan_duration_ms = value.get("scan_duration_ms")
+    if (
+        type(scanned_files) is not int
+        or scanned_files < 0
+        or type(scan_duration_ms) is not int
+        or scan_duration_ms < 0
+        or type(value.get("is_clean")) is not bool
+        or type(value.get("blocked")) is not bool
+        or not isinstance(value.get("summary"), str)
+        or not isinstance(value.get("findings"), list)
+        or not isinstance(value.get("severity_counts"), dict)
+    ):
+        return None
+
+    findings = []
+    for finding in value["findings"]:
+        serialized_finding = _serialize_security_finding(finding)
+        if serialized_finding is None:
+            return None
+        findings.append(serialized_finding)
+
+    severity_counts = {}
+    for severity in _PUBLIC_SEVERITIES:
+        if severity not in value["severity_counts"]:
+            continue
+        count = value["severity_counts"][severity]
+        if type(count) is not int or count < 0:
+            return None
+        severity_counts[severity] = count
+
+    return {
+        "scanned_files": scanned_files,
+        "scan_duration_ms": scan_duration_ms,
+        "findings": findings,
+        "severity_counts": severity_counts,
+        "is_clean": value["is_clean"],
+        "blocked": value["blocked"],
+        "summary": value["summary"],
+    }
+
+
+def _serialize_auto_fix(value: Any) -> Optional[dict]:
+    if not isinstance(value, dict):
+        return None
+    diagnosis = value.get("diagnosis")
+    actions = value.get("actions")
+    if not isinstance(diagnosis, str) or not isinstance(actions, list):
+        return None
+    from app.services.security_scanner import redact_sensitive_content
+
+    serialized_actions = []
+    for action in actions:
+        if not isinstance(action, dict):
+            return None
+        action_type = action.get("action")
+        path = action.get("path")
+        content = action.get("content")
+        if (
+            not isinstance(action_type, str)
+            or action_type not in _PUBLIC_AUTO_FIX_ACTIONS
+            or not isinstance(path, str)
+            or not isinstance(content, str)
+        ):
+            return None
+        serialized_actions.append({
+            "action": action_type,
+            "path": path,
+            "content": redact_sensitive_content(content),
+        })
+
+    return {
+        "diagnosis": redact_sensitive_content(diagnosis),
+        "actions": serialized_actions,
+    }
+
+
+def _sanitize_public_repo_url(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname or ""
+        if not hostname:
+            return ""
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        if parsed.port:
+            hostname = f"{hostname}:{parsed.port}"
+        return urlunsplit((parsed.scheme, hostname, parsed.path, "", ""))
+    except ValueError:
+        return ""
+
+
+def serialize_public_task(task: dict) -> dict:
+    """Return established public task fields using explicit nested schemas."""
+    if not isinstance(task, dict):
+        return {}
+
+    result = {}
+    for key in _PUBLIC_REQUIRED_STRING_FIELDS:
+        value = task.get(key)
+        if isinstance(value, str):
+            result[key] = value
+
+    for key in _PUBLIC_OPTIONAL_STRING_FIELDS:
+        value = task.get(key)
+        if value is None or isinstance(value, str):
+            if key in task:
+                result[key] = value
+
+    if isinstance(task.get("repo_url"), str):
+        result["repo_url"] = _sanitize_public_repo_url(task["repo_url"])
+
+    if type(task.get("security_warning")) is bool:
+        result["security_warning"] = task["security_warning"]
+
+    steps = task.get("steps")
+    if isinstance(steps, list):
+        result["steps"] = [
+            serialized_step
+            for step in steps
+            if (serialized_step := _serialize_task_step(step)) is not None
+        ]
+
+    if "security_report" in task:
+        report = _serialize_security_report(task["security_report"])
+        if report is not None:
+            result["security_report"] = report
+
+    if "auto_fix" in task:
+        auto_fix = _serialize_auto_fix(task["auto_fix"])
+        if auto_fix is not None:
+            result["auto_fix"] = auto_fix
+
+    return result
+
+
+def _serialize_queued_analysis_response(
+    status_value: Any,
+    task_id: Any,
+    message: Any,
+) -> dict:
+    """Serialize the small, public response returned when analysis is queued."""
+    if (
+        status_value != "queued"
+        or not isinstance(task_id, str)
+        or not isinstance(message, str)
+    ):
+        return {}
+    return {"status": status_value, "task_id": task_id, "message": message}
+
+
+def _require_task_owner(task: dict, current_user: str, is_admin: bool, action: str) -> None:
+    task_owner = task.get("user_id")
+    if not isinstance(task_owner, str) or not task_owner.strip():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Forbidden: This task has no verified owner and cannot be {action}.",
+        )
+    if task_owner != current_user and not is_admin:
+        logger.warning(f"Unauthorized {action} attempt for a task owned by another user.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Forbidden: You do not have permission to {action} this task.",
+        )
+
+
+def _require_task_identity(
+    task: dict,
+    expected_app_id: Optional[str] = None,
+    expected_owner_id: Optional[str] = None,
+) -> tuple[str, str]:
+    app_id = task.get("app_id")
+    owner_id = task.get("user_id")
+    if not isinstance(app_id, str) or not app_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task identity is missing or inconsistent.",
+        )
+    if not isinstance(owner_id, str) or not owner_id.strip():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task identity is missing or inconsistent.",
+        )
+    if (
+        (expected_app_id is not None and app_id != expected_app_id)
+        or (expected_owner_id is not None and owner_id != expected_owner_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Task identity is missing or inconsistent.",
+        )
+    return app_id, owner_id
 async def fetch_github_token(user_id: str) -> Optional[str]:
     """Fetches the GitHub OAuth token for a user from Clerk with caching and retries."""
     if not settings.CLERK_SECRET_KEY:
@@ -52,21 +343,43 @@ async def fetch_github_token(user_id: str) -> Optional[str]:
             if attempt < 2:
                 await asyncio.sleep(0.5 * (attempt + 1))
             else:
-                logger.error(f"Failed to fetch GitHub token from Clerk for {user_id} (attempt {attempt+1}/3): {e}")
+                logger.error(
+                    "Failed to fetch GitHub token from Clerk for user {} (attempt {}/3, {}).",
+                    user_id,
+                    attempt + 1,
+                    type(e).__name__,
+                )
 
     # Fallback to cached token if previously fetched for this session
     cached = _USER_GITHUB_TOKEN_CACHE.get(user_id)
     if cached:
         logger.info(f"Using cached GitHub token for {user_id}")
         return cached
-            
+
     return None
 
-async def analyze_repo_task(task_id: str, repo_url: str, branch: str, user_id: Optional[str] = None):
+async def analyze_repo_task(
+    task_id: str,
+    repo_url: str,
+    branch: str,
+    user_id: Optional[str],
+    app_id: str,
+):
     """
     Background task to clone, analyze, and generate files for a repo.
     """
-    logger.info(f"Starting analysis task {task_id} for {repo_url}")
+    task = task_manager.get_task(task_id)
+    if (
+        not task
+        or not isinstance(app_id, str)
+        or not app_id.strip()
+        or task.get("app_id") != app_id
+        or task.get("user_id") != user_id
+    ):
+        logger.error("Analysis task refused because its server identity is missing or inconsistent.")
+        return
+
+    logger.info(f"Starting analysis task {task_id}.")
     
     github_token = None
     if user_id:
@@ -96,7 +409,7 @@ async def analyze_repo_task(task_id: str, repo_url: str, branch: str, user_id: O
             # Check for obviously invalid URLs (no github.com domain)
             if "github.com" not in url_lower and "gitlab.com" not in url_lower and "bitbucket.org" not in url_lower:
                 clone_error_msg = (
-                    f"Cloning failed: '{repo_url}' does not appear to be a valid Git host URL. "
+                    f"Cloning failed: '{_sanitize_public_repo_url(repo_url)}' does not appear to be a valid Git host URL. "
                     "Please check the repository URL and try again."
                 )
                 is_likely_user_error = True
@@ -239,7 +552,16 @@ async def analyze_repo_task(task_id: str, repo_url: str, branch: str, user_id: O
             # We spawn this as a background asyncio task so it doesn't block the HTTP response or Task Manager
             import asyncio
             from app.services.github_actions import github_actions_service
-            asyncio.create_task(github_actions_service.monitor_workflow(repo_url, github_token, task_id=task_id, head_sha=pushed_sha))
+            asyncio.create_task(
+                github_actions_service.monitor_workflow(
+                    repo_url,
+                    github_token,
+                    task_id=task_id,
+                    head_sha=pushed_sha,
+                    app_id=app_id,
+                    owner_id=user_id,
+                )
+            )
         else:    
             update_kwargs = {
                 "status": "ready_to_deploy",
@@ -251,32 +573,36 @@ async def analyze_repo_task(task_id: str, repo_url: str, branch: str, user_id: O
                 if "security_report" in findings: update_kwargs["security_report"] = findings["security_report"]
             task_manager.update_task(task_id, **update_kwargs)
     except Exception as e:
-        import traceback
-        logger.error(f"Task {task_id} failed with exception: {e}")
-        logger.error(traceback.format_exc())
-        fail_kwargs = {"status": "failed", "message": str(e)}
+        logger.error("Task {} failed with {}.", task_id, type(e).__name__)
+        fail_kwargs = {"status": "failed", "message": "Analysis failed. Please retry."}
         try:
             if 'findings' in locals():
                 if "language" in findings: fail_kwargs["language"] = findings["language"]
                 if "estimated_duration" in findings: fail_kwargs["estimated_duration"] = findings["estimated_duration"]
-        except: pass
+        except Exception:
+            pass
         task_manager.update_task(task_id, **fail_kwargs)
         # Ensure cleanup on failure
         try:
             if 'workspace' in locals() and workspace:
                 repo_service.cleanup_workspace(workspace)
-        except:
+        except Exception:
             pass
 
 
-async def _resume_push(task_id: str):
+async def _resume_push(task_id: str, app_id: str, owner_id: str):
     """
     Resumes the deployment pipeline after the user confirms the security push.
     Called by the /confirm-push endpoint as a background task.
     """
     task = task_manager.get_task(task_id)
     if not task:
-        logger.error(f"confirm-push: task {task_id} not found.")
+        logger.error("Confirm-push task was not found.")
+        return
+    try:
+        _require_task_identity(task, app_id, owner_id)
+    except HTTPException:
+        logger.error("Confirm-push task refused because its server identity is inconsistent.")
         return
 
     import time
@@ -308,7 +634,14 @@ async def _resume_push(task_id: str):
             import asyncio
             from app.services.github_actions import github_actions_service
             asyncio.create_task(
-                github_actions_service.monitor_workflow(repo_url, github_token, task_id=task_id, head_sha=pushed_sha)
+                github_actions_service.monitor_workflow(
+                    repo_url,
+                    github_token,
+                    task_id=task_id,
+                    head_sha=pushed_sha,
+                    app_id=app_id,
+                    owner_id=owner_id,
+                )
             )
         else:
             update_kwargs = {
@@ -320,37 +653,86 @@ async def _resume_push(task_id: str):
             task_manager.update_task(task_id, **update_kwargs)
 
     except Exception as e:
-        import traceback
-        logger.error(f"confirm-push task {task_id} failed: {e}\n{traceback.format_exc()}")
-        task_manager.update_task(task_id, "failed", message=str(e))
+        logger.error("Confirm-push task {} failed with {}.", task_id, type(e).__name__)
+        task_manager.update_task(
+            task_id,
+            "failed",
+            message="Push failed. Please retry.",
+        )
         try:
             if workspace:
                 repo_service.cleanup_workspace(workspace)
-        except:
+        except Exception:
             pass
 
 @router.post("/analyze")
-async def start_analysis(request: AnalyzeRequest, background_tasks: BackgroundTasks):
+async def start_analysis(
+    request: AnalyzeRequest,
+    background_tasks: BackgroundTasks,
+    authenticated_user: Optional[str] = Depends(get_optional_user_id),
+):
+    """
+    Starts repository analysis and asset generation.
+    Mandatory authentication in production to prevent unauthenticated resource consumption.
+    Anonymous requests only permitted when explicitly allowed in development mode.
+    """
+    if not authenticated_user:
+        if settings.ENVIRONMENT == "production" or not settings.ALLOW_ANONYMOUS_DEV:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required to analyze repositories.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        effective_user = "anonymous_dev"
+    else:
+        effective_user = authenticated_user
+
     task_id = str(uuid.uuid4())
-    logger.info(f"Received analysis request for {request.repo_url}. Assigned ID: {task_id}")
+    app_id = uuid.uuid4().hex
+    logger.info(f"Received analysis request. Assigned task ID: {task_id}")
     
+    # Strictly bind user_id to authenticated identity, ignoring body value
+    request.user_id = effective_user
+
     # Initialize task status with user_id for isolation
-    task_manager.update_task(task_id, "initialized", repo_url=request.repo_url, user_id=request.user_id)
+    task_manager.update_task(
+        task_id,
+        "initialized",
+        repo_url=_sanitize_public_repo_url(request.repo_url),
+        user_id=request.user_id,
+        app_id=app_id,
+    )
     
-    background_tasks.add_task(analyze_repo_task, task_id, request.repo_url, request.branch, request.user_id)
+    background_tasks.add_task(
+        analyze_repo_task,
+        task_id,
+        request.repo_url,
+        request.branch,
+        request.user_id,
+        app_id,
+    )
     
-    return {
-        "status": "queued",
-        "task_id": task_id,
-        "message": f"Analysis for {request.repo_url} has been started in the background."
-    }
+    return _serialize_queued_analysis_response(
+        "queued",
+        task_id,
+        (
+            f"Analysis for {_sanitize_public_repo_url(request.repo_url)} "
+            "has been started in the background."
+        ),
+    )
 
 
 @router.post("/confirm-push/{task_id}")
-async def confirm_push(task_id: str, background_tasks: BackgroundTasks):
+async def confirm_push(
+    task_id: str,
+    background_tasks: BackgroundTasks,
+    current_user: str = Depends(get_current_user_id),
+    is_admin: bool = Depends(is_trusted_admin),
+):
     """
     User has reviewed the security findings and approved the GitHub push.
     Resumes the paused pipeline from the awaiting_push_confirmation state.
+    Enforces tenant ownership.
     """
     task = task_manager.get_task(task_id)
     if not task:
@@ -358,11 +740,17 @@ async def confirm_push(task_id: str, background_tasks: BackgroundTasks):
         from app.db.mongodb import db
         mongo_task = await db.get_deployment_by_id(task_id)
         if mongo_task and mongo_task.get("status") == "awaiting_push_confirmation":
-            task_manager.tasks[task_id] = mongo_task
+            resolved_task_id = mongo_task.get("id") or task_id
+            task_manager.tasks[resolved_task_id] = mongo_task
+            task_id = resolved_task_id
             task = mongo_task
 
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
+
+    _require_task_owner(task, current_user, is_admin is True, "confirm")
+    app_id, owner_id = _require_task_identity(task)
+
     if task.get("status") != "awaiting_push_confirmation":
         raise HTTPException(
             status_code=400,
@@ -381,26 +769,37 @@ async def confirm_push(task_id: str, background_tasks: BackgroundTasks):
         task["_github_token"] = await fetch_github_token(task["user_id"])
 
     logger.info(f"Task {task_id}: User confirmed push despite security findings. Resuming pipeline.")
-    background_tasks.add_task(_resume_push, task_id)
+    background_tasks.add_task(_resume_push, task_id, app_id, owner_id)
     return {"status": "resuming", "message": "Push confirmed. Deployment pipeline is resuming."}
 
 
 @router.post("/cancel-push/{task_id}")
-async def cancel_push(task_id: str):
+async def cancel_push(
+    task_id: str,
+    current_user: str = Depends(get_current_user_id),
+    is_admin: bool = Depends(is_trusted_admin),
+):
     """
     User has reviewed the security findings and declined the GitHub push.
     Cleans up the workspace and marks the task as cancelled (not failed).
+    Enforces tenant ownership.
     """
     task = task_manager.get_task(task_id)
     if not task:
         from app.db.mongodb import db
         mongo_task = await db.get_deployment_by_id(task_id)
         if mongo_task and mongo_task.get("status") == "awaiting_push_confirmation":
-            task_manager.tasks[task_id] = mongo_task
+            resolved_task_id = mongo_task.get("id") or task_id
+            task_manager.tasks[resolved_task_id] = mongo_task
+            task_id = resolved_task_id
             task = mongo_task
 
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
+
+    _require_task_owner(task, current_user, is_admin is True, "cancel")
+    _require_task_identity(task)
+
     if task.get("status") != "awaiting_push_confirmation":
         raise HTTPException(
             status_code=400,
@@ -420,7 +819,11 @@ async def cancel_push(task_id: str):
         try:
             repo_service.cleanup_workspace(workspace)
         except Exception as e:
-            logger.warning(f"Task {task_id}: cleanup failed during cancel-push: {e}")
+            logger.warning(
+                "Cancel-push cleanup failed for task {} ({}).",
+                task_id,
+                type(e).__name__,
+            )
 
     # Update to a neutral 'cancelled' state — not stored in MongoDB
     task["status"] = "security_warning"
@@ -434,38 +837,68 @@ async def cancel_push(task_id: str):
 
 
 @router.get("/status/{task_id}")
-async def get_task_status(task_id: str):
-    # Primary: check in-memory store (fast path, always up-to-date while server is running)
+@router.get("/task/{task_id}")
+async def get_task_status(
+    task_id: str,
+    current_user: str = Depends(get_current_user_id),
+    is_admin: bool = Depends(is_trusted_admin),
+):
+    """
+    Retrieves task status and metadata for a specific task ID.
+    Enforces authentication and tenant ownership verification.
+    Returns 403 Forbidden if the task belongs to another user.
+    """
+    # 1. Primary: check in-memory store
     task = task_manager.get_task(task_id)
     if task:
-        return task
+        try:
+            _require_task_owner(task, current_user, is_admin is True, "view")
+        except HTTPException:
+            logger.warning(
+                f"Unauthorized task access by user '{current_user}' to in-memory task '{task_id}'."
+            )
+            raise
+        return serialize_public_task(task)
 
-    # Fallback: task may have been written to MongoDB by a previous server process
-    # (e.g. uvicorn hot-reload during a long-running GitHub Actions monitor).
+    # 2. Fallback: check MongoDB
     from app.db.mongodb import db
     mongo_task = await db.get_deployment_by_id(task_id)
     if mongo_task:
+        try:
+            _require_task_owner(mongo_task, current_user, is_admin is True, "view")
+        except HTTPException:
+            logger.warning(
+                f"Unauthorized task access by user '{current_user}' to persisted task '{task_id}'."
+            )
+            raise
         logger.info(
             f"Status lookup: task {task_id} not in memory — serving from MongoDB fallback "
             f"(status={mongo_task.get('status')})."
         )
-        return mongo_task
+        return serialize_public_task(mongo_task)
 
-    raise HTTPException(status_code=404, detail="Task not found")
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+
 
 @router.get("/tasks")
-async def list_recent_tasks(user_id: Optional[str] = None):
+async def list_recent_tasks(
+    current_user: str = Depends(get_current_user_id),
+    limit: int = 50,
+):
     """
-    Returns a deduplicated list of all recent deployment tasks for a user,
+    Returns a deduplicated list of all recent deployment tasks for the authenticated user,
     merging persistent MongoDB records with active in-memory tasks.
+    Caller-supplied user_id parameters are ignored to prevent unauthorized data access.
     """
     from app.db.mongodb import db, normalize_repo_url
 
-    # 1. Fetch persistent deployments from MongoDB
-    mongo_deployments = await db.list_deployments(user_id=user_id, limit=50)
+    effective_user_id = current_user
 
-    # 2. Fetch in-memory tasks (live active runs)
-    in_memory = task_manager.list_tasks(user_id=user_id)
+    # 1. Fetch persistent deployments from MongoDB strictly for this user
+    mongo_deployments = await db.list_deployments(user_id=effective_user_id, limit=limit)
+
+    # 2. Fetch in-memory tasks strictly for this user
+    in_memory = task_manager.list_tasks(user_id=effective_user_id)
 
     # 3. Merge: key by normalized repository URL so re-tests always update the same row
     merged_map = {}
@@ -476,57 +909,111 @@ async def list_recent_tasks(user_id: Optional[str] = None):
     for task in in_memory:
         key = normalize_repo_url(task.get("repo_url")).lower() or task.get("id")
         if key in merged_map:
-            # Active in-memory state overrides / enriches stored record
-            merged_map[key] = {**merged_map[key], **task}
+            merged_map[key] = {**merged_map[key], **serialize_public_task(task)}
         else:
-            merged_map[key] = task
+            merged_map[key] = serialize_public_task(task)
 
-    result = list(merged_map.values())
+    result = [serialize_public_task(task) for task in merged_map.values()]
     result.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
     return result
 
+
 @router.get("/stats")
-async def get_deployment_analytics(user_id: Optional[str] = None):
-    """Retrieves deployment statistics from MongoDB for the analytics dashboard, isolated by user."""
+async def get_deployment_analytics(
+    current_user: str = Depends(get_current_user_id),
+):
+    """Retrieves deployment statistics from MongoDB, strictly isolated to the authenticated user."""
     from app.db.mongodb import db
-    return await db.get_deployment_stats(user_id=user_id)
+    return await db.get_deployment_stats(user_id=current_user)
+
 
 class AutoFixRequest(BaseModel):
     repo_url: str
-    user_id: str
     actions: list
+    user_id: Optional[str] = None
     task_id: Optional[str] = None   # the original deployment task to update after auto-fix
 
+
 @router.post("/auto-fix")
-async def trigger_auto_fix(request: AutoFixRequest):
-    """Triggers the GitHub Auto-Fix mechanism using the user's Clerk Token."""
-    github_token = await fetch_github_token(request.user_id)
+async def trigger_auto_fix(
+    request: AutoFixRequest,
+    current_user: str = Depends(get_current_user_id),
+    is_admin: bool = Depends(is_trusted_admin),
+):
+    """
+    Triggers GitHub Auto-Fix mechanism.
+    Strictly binds user_id to authenticated identity, verifies task ownership,
+    and retrieves GitHub credentials safely without logging.
+    """
+    effective_user_id = current_user
+    request.user_id = effective_user_id
+
+    # If task_id is supplied, verify ownership of the task
+    task_id = None
+    app_id = None
+    owner_id = None
+    actions_to_apply = request.actions
+    if request.task_id:
+        task = task_manager.get_task(request.task_id)
+        if not task:
+            from app.db.mongodb import db
+            task = await db.get_deployment_by_id(request.task_id)
+        if not task:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+        _require_task_owner(task, effective_user_id, is_admin is True, "run auto-fix on")
+        app_id, owner_id = _require_task_identity(task)
+        task_id = task.get("id") or request.task_id
+        task_manager.tasks[task_id] = task
+        generated_actions = task_manager.get_generated_auto_fix_actions(task_id)
+        if generated_actions is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Generated auto-fix is no longer available in memory; rerun analysis before applying it.",
+            )
+        from app.db.mongodb import normalize_repo_url
+        if normalize_repo_url(request.repo_url) != normalize_repo_url(task.get("repo_url")):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+        actions_to_apply = generated_actions
+
+    github_token = await fetch_github_token(effective_user_id)
     if not github_token:
-        raise HTTPException(status_code=401, detail="User GitHub token could not be retrieved.")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User GitHub token could not be retrieved."
+        )
 
     clean_url = request.repo_url.replace(".git", "")
     parts = clean_url.split("/")
     if len(parts) < 2:
         raise HTTPException(status_code=400, detail="Invalid repository URL.")
-        
+
     owner = parts[-2]
     repo = parts[-1]
 
     from app.services.github_actions import github_actions_service
-    success = await github_actions_service.apply_auto_fix(owner, repo, github_token, request.actions)
-    
+    try:
+        success = await github_actions_service.apply_auto_fix(
+            owner, repo, github_token, actions_to_apply
+        )
+    finally:
+        if task_id:
+            task_manager.clear_generated_auto_fix(task_id)
+
     if not success:
         raise HTTPException(status_code=500, detail="Failed to apply auto-fix to repository.")
 
     # Re-trigger monitoring for the new pipeline run, threading the original task_id
-    # so the task is updated to completed/failed when the auto-fix pipeline finishes.
     import asyncio
     asyncio.create_task(
         github_actions_service.monitor_workflow(
             request.repo_url,
             github_token,
-            task_id=request.task_id or None,   # None is safe — monitor still runs, just no task update
+            task_id=task_id,
+            app_id=app_id,
+            owner_id=owner_id,
         )
     )
+
+    return {"status": "success", "message": "Auto-fix applied successfully. GitHub Actions will trigger a rebuild shortly."}
 
     return {"status": "success", "message": "Auto-fix applied successfully. GitHub Actions will trigger a rebuild shortly."}

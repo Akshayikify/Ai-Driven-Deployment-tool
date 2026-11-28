@@ -18,7 +18,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: backend-build-${{ github.ref }}
@@ -28,6 +27,19 @@ jobs:
   test:
     name: Run Backend Test Suite (Python 3.11)
     runs-on: ubuntu-latest
+    env:
+      MONGO_URI: mongodb://localhost:27017/ai_deployment_tool_test
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'quit(db.adminCommand({ ping: 1 }).ok ? 0 : 1)'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 5s
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -44,17 +56,39 @@ jobs:
           pip install -r backend/requirements.txt
           pip install pytest pytest-asyncio
 
+      - name: Wait for test MongoDB readiness
+        env:
+          MONGODB_CONTAINER_ID: ${{ job.services.mongodb.id }}
+        run: |
+          for attempt in $(seq 1 30); do
+            MONGO_STATUS=$(docker inspect --format='{{.State.Health.Status}}' "$MONGODB_CONTAINER_ID" 2>/dev/null || true)
+            if [ "$MONGO_STATUS" = "healthy" ]; then
+              echo "Test MongoDB service is healthy."
+              exit 0
+            fi
+            if [ "$MONGO_STATUS" = "unhealthy" ]; then
+              echo "Test MongoDB service became unhealthy."
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "Test MongoDB service did not become healthy within 60 seconds."
+          exit 1
+
       - name: Execute Regression & Security Test Suite
         env:
           PYTHONPATH: "backend"
           ENVIRONMENT: "development"
         run: |
-          python -m pytest backend/tests/test_k8s_production.py backend/tests/test_ai_providers.py backend/tests/test_readiness.py -v --tb=short
+          python -m pytest backend/tests/test_k8s_production.py backend/tests/test_ai_providers.py backend/tests/test_readiness.py backend/tests/test_security_remediation.py -v --tb=short
 
   build-and-smoke-test:
     name: Build & Smoke Test Production Container
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     env:
       IMAGE_RELEASE_TAG: ghcr.io/akshayikify/ai-driven-deployment-tool/backend:v1.1.0
       IMAGE_COMMIT_TAG: ghcr.io/akshayikify/ai-driven-deployment-tool/backend:v1.1.0-${{ github.sha }}
@@ -116,8 +150,14 @@ jobs:
             -e ENVIRONMENT=production \
             -e JWT_SECRET_KEY=smoke-test-dummy-secret-32-chars-long! \
             -e ADMIN_PASSWORD=SmokeAdminPass123! \
+            -e CLERK_SECRET_KEY=smoke-test-clerk-secret-key-not-real \
             -e CLERK_ISSUER=https://trusted.clerk.example.com \
+            -e CLERK_JWKS_URL=https://trusted.clerk.example.com/.well-known/jwks.json \
+            -e CLERK_WEBHOOK_SECRET=smoke-test-webhook-secret-value-32-chars \
             -e APPS_BASE_DOMAIN=apps.example.com \
+            -e APPS_TLS_SECRET_NAME=smoke-test-tls \
+            -e DEBUG=false \
+            -e ALLOW_ANONYMOUS_DEV=false \
             -e MONGO_URI="$MONGO_URI" \
             --add-host=host.docker.internal:host-gateway \
             -p 8000:8000 \
@@ -189,7 +229,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # The manifest check is not atomic; enforce immutable tags in GHCR as well.
+          # This preflight is non-atomic; registry-side immutable-tag protection is recommended.
           TOKEN_RESPONSE=$(curl --silent --show-error \
             --user "$GITHUB_ACTOR:$GITHUB_TOKEN" \
             --get \

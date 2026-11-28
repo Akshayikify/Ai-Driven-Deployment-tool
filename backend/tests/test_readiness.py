@@ -162,3 +162,25 @@ class TestMongoDBReadiness(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 503)
 
             mongo_client.close.assert_called_once()
+
+    async def test_startup_fails_when_required_webhook_index_initialization_fails(self):
+        from app.db.mongodb import WebhookIndexInitializationError
+
+        with (
+            patch(
+                "app.main.db.connect_to_mongo",
+                new=AsyncMock(
+                    side_effect=WebhookIndexInitializationError(
+                        "index initialization failed"
+                    )
+                ),
+            ),
+            patch("app.main.db.close_mongo_connection", new=AsyncMock()) as close,
+        ):
+            with self.assertRaisesRegex(
+                WebhookIndexInitializationError, "index initialization failed"
+            ):
+                async with lifespan(app):
+                    self.fail("lifespan should not start without the required index")
+
+        close.assert_awaited_once()

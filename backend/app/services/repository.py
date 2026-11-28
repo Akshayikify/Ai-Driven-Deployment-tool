@@ -18,6 +18,21 @@ class RepositoryService:
             os.makedirs(self.base_temp_dir, exist_ok=True)
             logger.info(f"Created base temporary directory: {self.base_temp_dir}")
 
+    @staticmethod
+    def _safe_repo_url_for_log(repo_url: str) -> str:
+        try:
+            parsed = urlparse(repo_url)
+            host = parsed.hostname or ""
+            if not host:
+                return "<repository URL>"
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            if parsed.port:
+                host = f"{host}:{parsed.port}"
+            return parsed._replace(netloc=host, query="", fragment="").geturl()
+        except ValueError:
+            return "<repository URL>"
+
     def _resolve_host(self, host: str) -> Optional[str]:
         """
         Resolves hostname using Public DNS (8.8.8.8, 1.1.1.1) to avoid local ISP DNS failures.
@@ -105,9 +120,16 @@ class RepositoryService:
             if token:
                 if "https://" in repo_url:
                     clone_url = repo_url.replace("https://", f"https://{token}@")
-                logger.info(f"Cloning {repo_url} with authentication...")
+                logger.info(
+                    "Cloning {} with authentication.",
+                    self._safe_repo_url_for_log(repo_url),
+                )
             else:
-                logger.info(f"Cloning {repo_url} (branch: {branch}) into {target_dir}...")
+                logger.info(
+                    "Cloning {} (branch: {}) into workspace.",
+                    self._safe_repo_url_for_log(repo_url),
+                    branch,
+                )
 
             # Extract host for DNS fallback resolution
             parsed = urlparse(repo_url)
@@ -125,7 +147,11 @@ class RepositoryService:
             except Exception as branch_err:
                 # The requested branch may not exist (e.g. repo uses `master`);
                 # retry on the remote's default branch before giving up.
-                logger.warning(f"Clone of branch '{branch}' failed ({branch_err}); retrying on default branch...")
+                logger.warning(
+                    "Clone of branch {} failed ({}); retrying on default branch.",
+                    branch,
+                    type(branch_err).__name__,
+                )
                 clone_kwargs.pop("branch", None)
                 self._rmtree(target_dir)
                 repo = Repo.clone_from(clone_url, target_dir, **clone_kwargs)
@@ -136,13 +162,23 @@ class RepositoryService:
                     with repo.config_writer() as cw:
                         cw.set_value("http", "curloptResolve", f"{host}:443:{resolved_ip}")
                 except Exception as cw_err:
-                    logger.debug(f"Failed to persist curloptResolve in local config: {cw_err}")
+                    logger.debug(
+                        "Could not persist the DNS override in local Git configuration ({}).",
+                        type(cw_err).__name__,
+                    )
 
             repo.close()  # Close the handle immediately after cloning
-            logger.info(f"Successfully cloned {repo_url}")
+            logger.info(
+                "Successfully cloned {}.",
+                self._safe_repo_url_for_log(repo_url),
+            )
             return target_dir
         except Exception as e:
-            logger.error(f"Failed to clone repository {repo_url}: {e}")
+            logger.error(
+                "Failed to clone repository {} ({}).",
+                self._safe_repo_url_for_log(repo_url),
+                type(e).__name__,
+            )
             return None
 
     def push_changes(self, workspace_path: str, commit_message: str = "Add generated deployment files"):
@@ -174,7 +210,10 @@ class RepositoryService:
                     with repo.config_writer() as cw:
                         cw.set_value("http", "curloptResolve", f"{host}:443:{resolved_ip}")
             except Exception as res_err:
-                logger.debug(f"Could not update curloptResolve before push: {res_err}")
+                logger.debug(
+                    "Could not update the DNS override before push ({}).",
+                    type(res_err).__name__,
+                )
 
             logger.info(f"Pushing changes to remote...")
             push_results = origin.push()
@@ -184,7 +223,7 @@ class RepositoryService:
             logger.info("Successfully pushed changes to GitHub.")
             return repo.head.commit.hexsha
         except Exception as e:
-            logger.error(f"Failed to push changes: {e}")
+            logger.error("Failed to push changes ({}).", type(e).__name__)
             return None
         finally:
             if repo:

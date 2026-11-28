@@ -52,6 +52,73 @@
 
 ---
 
+### Production backend configuration
+
+Production startup requires explicit `MONGO_URI`, `JWT_SECRET_KEY`, `ADMIN_PASSWORD`,
+`CLERK_SECRET_KEY`, `CLERK_ISSUER`, and `CLERK_WEBHOOK_SECRET` values. The Clerk
+secret key is used to retrieve the authenticated user's GitHub OAuth token for
+repository and deployment operations. Configure either
+`CLERK_JWKS_URL` or `CLERK_PEM_PUBLIC_KEY` for RS256 verification, set
+`ENVIRONMENT=production`, `DEBUG=false`, and `ALLOW_ANONYMOUS_DEV=false`.
+
+Production ingress also requires `APPS_BASE_DOMAIN` and `APPS_TLS_SECRET_NAME`.
+The administrator or approved certificate manager must provision and validate
+the named TLS Secret in `TARGET_NAMESPACE` before deployment. This application
+does not create certificates, read TLS Secret contents or private keys, or
+configure wildcard DNS. Production ingress generation references the configured
+Secret through `spec.tls` and uses the `websecure` entrypoint. Without an explicit
+valid TLS Secret name, production ingress generation fails closed. The backend
+ServiceAccount does not require permission to read Kubernetes Secrets.
+
+In the development Minikube path, each application gets a separately named GHCR
+image-pull Secret labeled with its hashed owner and application identity. The
+manager creates it only when absent, updates it only when those labels match and
+the resource version is current, and removes it on application deletion using
+UID and resource-version preconditions. Missing or foreign ownership metadata
+and concurrent changes fail safely. Existing legacy shared pull Secrets are
+left untouched; an administrator should remove them only after confirming that
+no remaining workload references them. This Minikube workflow does not grant
+Secret-reading permissions to the production K3s backend ServiceAccount.
+GHCR credentials are written only to randomly named temporary files inside a
+private temporary directory. POSIX files/directories are created with and
+verified at `0600`/`0700`; Windows uses a protected, non-inheriting ACL for the
+current account and SYSTEM, verified before any Kubernetes command runs. The
+files and directory are removed after the operation on success or failure.
+Cleanup failure aborts the operation and reports that sensitive temporary
+material may remain; an operator must remove the private temporary material
+before retrying. After stopping the backend, inspect only stranded
+`autodeploy-ghcr-*` directories under the operating system temporary root,
+confirm no live process is using them, and remove those specific directories;
+do not bulk-delete unrelated temporary files.
+
+Generated auto-fix patches are retained only in process memory until a manual
+application attempt; the MongoDB task schema stores a value-redacted
+representation, never the raw patch. Applying a persisted, redacted suggestion
+is refused after reload and requires regeneration so source code is not
+corrupted. Auto-fix responses and persisted values redact high-confidence
+credential patterns using the existing security-scanner rules and entropy
+check. This is best-effort, not a guarantee: repository files and workflow logs
+may already have been sent to an AI provider before response redaction, and
+unknown secret formats can evade detection. A separate design should add
+pre-provider data controls and a reviewable secret-handling policy rather than
+removing legitimate code output.
+
+Webhook event records currently use a unique event-ID index and a 24-hour TTL
+on `created_at`; the TTL also applies while an event is `processing`. A handler
+that remains active beyond the retention period could therefore lose its claim
+record before completion. Address this in a separate schema migration that
+expires terminal records only or adds a tested processing lease/heartbeat;
+do not treat the current TTL as a processing lease.
+
+The `v1.1.0` release image tag is published only by manually dispatching the
+backend workflow with `publish_release` explicitly enabled. The workflow checks
+that the tag is absent before publishing, but this registry check is non-atomic;
+concurrent publishers could race. Treat release publication as an intentional,
+single-operator action and configure registry-side immutable-tag protection
+where available.
+
+---
+
 ## 🐳 Docker & Minikube Setup (Local Kubernetes)
 
 AutoDeploy.ai uses Minikube to deploy your containerized applications locally. Follow these steps carefully to set up a stable environment.

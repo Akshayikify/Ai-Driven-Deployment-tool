@@ -96,10 +96,10 @@ ENV PORT=8000 \
 
 EXPOSE 8000
 
-# Healthcheck — hits the /health endpoint every 30 s
+# Healthcheck — requires a successful MongoDB ping through /ready
 # start-period is set to 30s to allow Python module loading and MongoDB ping lifespan check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD curl -f http://localhost:${PORT}/health || exit 1
+    CMD curl -f http://localhost:${PORT}/ready || exit 1
 
 # Production startup — no --reload, workers scaled to 1 for K3s pod-per-replica
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers 1 --log-level info"]

@@ -29,7 +29,12 @@ class GitHubActionsService:
                 if runs:
                     return runs[0]  # Get the most recent run
             except Exception as e:
-                logger.error(f"Failed to fetch workflow runs for {owner}/{repo}: {type(e).__name__}: {e}")
+                logger.error(
+                    "Failed to fetch workflow runs for {}/{} ({}).",
+                    owner,
+                    repo,
+                    type(e).__name__,
+                )
         return None
 
     async def _get_job_steps(self, jobs_url: str, token: str) -> list:
@@ -47,7 +52,10 @@ class GitHubActionsService:
                 data = response.json()
                 return data.get("jobs", [])
             except Exception as e:
-                logger.error(f"Failed to fetch jobs at {jobs_url}: {e}")
+                logger.error(
+                    "Failed to fetch workflow jobs ({}).",
+                    type(e).__name__,
+                )
         return []
 
     async def _get_job_logs(self, owner: str, repo: str, job_id: int, token: str) -> Optional[str]:
@@ -65,9 +73,11 @@ class GitHubActionsService:
                 response.raise_for_status()
                 return response.text
             except Exception as e:
-                import traceback
-                logger.error(f"Failed to download logs for job {job_id}: {e}")
-                logger.error(traceback.format_exc())
+                logger.error(
+                    "Failed to download workflow logs for job {} ({}).",
+                    job_id,
+                    type(e).__name__,
+                )
         return None
 
     async def _get_raw_github_file(self, owner: str, repo: str, path: str, token: str) -> Optional[str]:
@@ -84,7 +94,11 @@ class GitHubActionsService:
                 if response.status_code == 200:
                     return response.text
             except Exception as e:
-                logger.error(f"Failed to fetch raw file {path} from GitHub: {e}")
+                logger.error(
+                    "Failed to fetch repository file {} ({}).",
+                    path,
+                    type(e).__name__,
+                )
         return None
 
     async def apply_auto_fix(self, owner: str, repo: str, token: str, actions: list) -> bool:
@@ -130,7 +144,11 @@ class GitHubActionsService:
                     put_resp.raise_for_status()
                     logger.info(f"[AI Agent] Successfully pushed fix for {path}")
                 except Exception as e:
-                    logger.error(f"[AI Agent] Failed to push fix for {path}: {e}")
+                    logger.error(
+                        "[AI Agent] Failed to push a fix for {} ({}).",
+                        path,
+                        type(e).__name__,
+                    )
                     return False
         return True
 
@@ -141,18 +159,39 @@ class GitHubActionsService:
         task_id: Optional[str] = None,
         is_retry: bool = False,       # FIX-7: prevents infinite auto-fix → re-monitor loops
         head_sha: Optional[str] = None,   # commit pushed by this task; scopes run discovery to it
+        app_id: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ):
         """
         Monitors a newly triggered GitHub Actions workflow and logs the progress natively.
         Also updates the TaskManager if task_id is provided.
         """
         from app.services.task_manager import task_manager
+
+        if task_id:
+            task = task_manager.get_task(task_id)
+            stored_app_id = task.get("app_id") if task else None
+            stored_owner_id = task.get("user_id") if task else None
+            if (
+                not isinstance(stored_app_id, str)
+                or not stored_app_id.strip()
+                or not isinstance(stored_owner_id, str)
+                or not stored_owner_id.strip()
+                or (app_id is not None and app_id != stored_app_id)
+                or (owner_id is not None and owner_id != stored_owner_id)
+            ):
+                logger.error(
+                    "Refusing workflow monitoring because task identity is missing or inconsistent."
+                )
+                return
+            app_id = stored_app_id
+            owner_id = stored_owner_id
         
         # 1. Parse Owner and Repo from URL
         clean_url = repo_url.replace(".git", "")
         parts = clean_url.split("/")
         if len(parts) < 2:
-            logger.error(f"Could not parse repository owner and name from URL: {repo_url}")
+            logger.error("Could not parse repository owner and name from the supplied URL.")
             if task_id:
                 task_manager.update_task(task_id, "failed", message="Invalid repository URL")
             return
@@ -260,11 +299,44 @@ class GitHubActionsService:
                 if conclusion == "success":
                     logger.info(f"🎉 Pipeline Complete! Your application is officially deployed and stored in GHCR!")
                     if task_id:
-                        # Construct the GHCR image URL
+                        task = task_manager.get_task(task_id)
+                        if (
+                            not task
+                            or task.get("user_id") != owner_id
+                            or task.get("app_id") != app_id
+                        ):
+                            logger.error(
+                                "Refusing deployment because the pipeline task identity changed."
+                            )
+                            return
+                        if not isinstance(owner_id, str) or not owner_id.strip():
+                            logger.error("Refusing deployment because the pipeline task has no verified owner.")
+                            task_manager.update_task(
+                                task_id,
+                                "failed",
+                                message="Deployment requires a verified application owner.",
+                            )
+                            return
+                        if not isinstance(app_id, str) or not app_id.strip():
+                            logger.error("Refusing deployment because the pipeline task has no server-generated application ID.")
+                            task_manager.update_task(
+                                task_id,
+                                "failed",
+                                message="Deployment requires a server-generated application ID.",
+                            )
+                            return
                         ghcr_image = f"ghcr.io/{owner.lower()}/{repo.lower()}:latest"
-                        from app.services.minikube_deployment_manager import deploy_to_minikube_bg
+                        from app.services.deployment_factory import get_deployment_manager
+                        manager = get_deployment_manager()
                         asyncio.create_task(
-                            deploy_to_minikube_bg(task_id, repo, ghcr_image, token)
+                            manager.deploy(
+                                task_id,
+                                repo,
+                                ghcr_image,
+                                token,
+                                app_id=app_id.strip(),
+                                owner_id=owner_id.strip(),
+                            )
                         )
                 else:
                     logger.error(f"🚨 Pipeline terminated with conclusion: {conclusion}. Please check your GitHub Actions tab.")
@@ -310,7 +382,7 @@ class GitHubActionsService:
                                 file_contexts=file_contexts
                             )
                             if diagnosis_json:
-                                logger.info(f"[AUTO_FIX_PAYLOAD] {diagnosis_json}")
+                                logger.info("[AI Agent] Build-failure diagnosis received.")
                                 try:
                                     import json as _json
                                     auto_fix_data = _json.loads(diagnosis_json)
@@ -343,6 +415,8 @@ class GitHubActionsService:
                                                     repo_url, token,
                                                     task_id=task_id,
                                                     is_retry=True,  # prevent further auto-fix loops
+                                                    app_id=app_id,
+                                                    owner_id=owner_id,
                                                 )
                                             )
                                             return  # this invocation ends; retry takes over
@@ -354,15 +428,20 @@ class GitHubActionsService:
 
                                     # Store auto-fix data on task for manual frontend trigger
                                     if task_id and task_id in task_manager.tasks:
-                                        task_manager.tasks[task_id]["auto_fix"] = auto_fix_data
+                                        task_manager.set_generated_auto_fix(
+                                            task_id,
+                                            auto_fix_data,
+                                        )
                                         task_manager.update_task(
                                             task_id,
                                             "failed",
                                             message=f"Pipeline failed with conclusion: {conclusion}. Auto-fix suggestion is ready.",
-                                            auto_fix=auto_fix_data
                                         )
                                 except Exception as json_err:
-                                    logger.error(f"Failed to parse or store auto-fix payload: {json_err}")
+                                    logger.error(
+                                        "Failed to parse or store auto-fix payload ({}).",
+                                        type(json_err).__name__,
+                                    )
                 
                 if conclusion == "success":
                     logger.info(f"🔗 View Full Logs: https://github.com/{owner}/{repo}/actions/runs/{run_id}")

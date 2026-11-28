@@ -17,6 +17,13 @@ __pycache__/
 .env
 .env.*
 *.env
+*.pem
+*.key
+*.pkcs8
+id_rsa*
+id_ed25519*
+secrets*
+*credential*
 
 # ── Development / test artifacts ─────────────────────────────────────────────
 .pytest_cache/

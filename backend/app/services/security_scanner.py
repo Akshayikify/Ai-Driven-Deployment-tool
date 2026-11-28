@@ -643,6 +643,43 @@ def _shannon_entropy(data: str) -> float:
     return -sum((count / length) * math.log2(count / length) for count in freq.values())
 
 
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN (?:(?:RSA|EC|OPENSSH) )?PRIVATE KEY-----"
+    r"[\s\S]*?(?:-----END (?:(?:RSA|EC|OPENSSH) )?PRIVATE KEY-----|$)"
+    r"|-----BEGIN PGP PRIVATE KEY BLOCK-----"
+    r"[\s\S]*?(?:-----END PGP PRIVATE KEY BLOCK-----|$)"
+)
+_AUTHORIZATION_CREDENTIAL_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/-]+=*"
+)
+
+
+def redact_sensitive_content(content: str) -> str:
+    """Redact high-confidence secret matches without rewriting ordinary code."""
+    redacted = _PRIVATE_KEY_BLOCK_RE.sub("[REDACTED PRIVATE KEY]", content)
+    redacted = _AUTHORIZATION_CREDENTIAL_RE.sub(r"\1 [REDACTED]", redacted)
+    for rule_id, _, _, pattern, _ in SECRET_PATTERNS:
+        if rule_id != "GCP_SERVICE_ACCOUNT_EMAIL":
+            redacted = pattern.sub("[REDACTED]", redacted)
+
+    lines = redacted.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        matches = list(_ASSIGNMENT_RE.finditer(line))
+        for match in reversed(matches):
+            value = match.group(1)
+            if (
+                ENTROPY_MIN_LENGTH <= len(value) <= ENTROPY_MAX_LENGTH
+                and value != value.lower()
+                and _shannon_entropy(value) >= ENTROPY_THRESHOLD
+            ):
+                lines[index] = (
+                    lines[index][:match.start(1)]
+                    + "[REDACTED]"
+                    + lines[index][match.end(1):]
+                )
+    return "".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Module-level singleton (matches existing service pattern in this project)
 # ---------------------------------------------------------------------------

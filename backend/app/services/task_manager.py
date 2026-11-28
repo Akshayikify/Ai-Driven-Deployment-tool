@@ -2,11 +2,14 @@ from typing import Dict, Any, Optional
 import datetime
 from loguru import logger
 
+from app.services.task_persistence import serialize_task_for_persistence
+
+
 class TaskManager:
     def __init__(self):
         # In-memory store for now. In production, use Redis or Database.
         self.tasks: Dict[str, Any] = {}
-        # Alias map: old_task_id -> new_task_id when a repo is re-tested
+        # Legacy alias map retained for compatibility with existing in-memory state.
         self.task_aliases: Dict[str, str] = {}
 
     def update_task(self, task_id: str, status: str, message: str = "", user_id: Optional[str] = None, **kwargs):
@@ -16,19 +19,6 @@ class TaskManager:
         """
         if task_id not in self.tasks:
             repo_url = kwargs.get("repo_url", "Unknown")
-            
-            # If re-testing an existing repo, clean up any previous in-memory task for that repo
-            if repo_url and repo_url != "Unknown":
-                from app.db.mongodb import normalize_repo_url
-                clean_target = normalize_repo_url(repo_url).lower()
-                if clean_target:
-                    stale_ids = [
-                        tid for tid, t in self.tasks.items()
-                        if normalize_repo_url(t.get("repo_url")).lower() == clean_target and tid != task_id
-                    ]
-                    for stale_id in stale_ids:
-                        self.task_aliases[stale_id] = task_id
-                        self.tasks.pop(stale_id, None)
 
             self.tasks[task_id] = {
                 "id": task_id,
@@ -56,6 +46,15 @@ class TaskManager:
         
         task = self.tasks[task_id]
         
+        if user_id and task.get("user_id") and task["user_id"] != user_id:
+            raise ValueError("A task's authenticated owner cannot be changed.")
+        if (
+            "app_id" in kwargs
+            and task.get("app_id")
+            and kwargs["app_id"] != task["app_id"]
+        ):
+            raise ValueError("A task's application identity cannot be changed.")
+
         # If user_id was provided later, update it (though it should be provided at creation)
         if user_id:
             task["user_id"] = user_id
@@ -218,10 +217,65 @@ class TaskManager:
             )
         else:
             try:
-                # Pass a snapshot copy to avoid in-flight mutation race conditions
-                asyncio.create_task(db.store_deployment_data(task.copy()))
+                snapshot = serialize_task_for_persistence(task)
+                asyncio.create_task(db.store_deployment_data(snapshot))
             except Exception as e:
-                logger.warning(f"Failed to trigger MongoDB sync for task {task_id}: {e}")
+                logger.warning(
+                    "Failed to trigger MongoDB sync for task {} ({}).",
+                    task_id,
+                    type(e).__name__,
+                )
+
+    def set_generated_auto_fix(self, task_id: str, auto_fix: Any) -> bool:
+        """Retain generated patch content only in this process for manual application."""
+        if not isinstance(auto_fix, dict):
+            return False
+        diagnosis = auto_fix.get("diagnosis")
+        actions = auto_fix.get("actions")
+        if not isinstance(diagnosis, str) or not isinstance(actions, list):
+            return False
+
+        normalized_actions = []
+        for action in actions:
+            if not isinstance(action, dict):
+                return False
+            action_type = action.get("action")
+            path = action.get("path")
+            content = action.get("content")
+            if (
+                not isinstance(action_type, str)
+                or action_type not in {"create_file", "modify_file"}
+                or not isinstance(path, str)
+                or not isinstance(content, str)
+            ):
+                return False
+            normalized_actions.append({
+                "action": action_type,
+                "path": path,
+                "content": content,
+            })
+
+        task = self.tasks.get(task_id)
+        if task is None:
+            return False
+        task["auto_fix"] = {"diagnosis": diagnosis, "actions": normalized_actions}
+        task["_auto_fix_raw_available"] = True
+        return True
+
+    def get_generated_auto_fix_actions(self, task_id: str) -> Optional[list]:
+        task = self.tasks.get(task_id)
+        if not task or task.get("_auto_fix_raw_available") is not True:
+            return None
+        auto_fix = task.get("auto_fix")
+        if not isinstance(auto_fix, dict) or not isinstance(auto_fix.get("actions"), list):
+            return None
+        return auto_fix["actions"]
+
+    def clear_generated_auto_fix(self, task_id: str) -> None:
+        task = self.tasks.get(task_id)
+        if task is not None:
+            task.pop("auto_fix", None)
+            task.pop("_auto_fix_raw_available", None)
 
     def _update_step(self, task: dict, step_id: str, status: str):
         for step in task["steps"]:

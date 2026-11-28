@@ -85,12 +85,18 @@ def normalize_repo_url(url: Optional[str]) -> str:
     return u
 
 
+class WebhookIndexInitializationError(RuntimeError):
+    """Raised when production cannot establish the indexes required for safe webhook processing."""
+
+
 class MongoDB:
     client: AsyncIOMotorClient = None
     db = None
+    webhook_index_ready = False
 
     async def connect_to_mongo(self):
-        logger.info(f"Connecting to MongoDB at {settings.MONGO_URI[:20]}...")
+        self.webhook_index_ready = False
+        logger.info("Connecting to the configured MongoDB instance.")
         try:
             self.client = AsyncIOMotorClient(
                 settings.MONGO_URI,
@@ -104,15 +110,28 @@ class MongoDB:
             logger.info("Successfully connected to MongoDB.")
             # Initialize required collections and indexes (e.g. Svix webhook deduplication)
             await self.init_db_indexes()
+        except WebhookIndexInitializationError:
+            try:
+                await self.close_mongo_connection()
+            except Exception as cleanup_error:
+                logger.error(
+                    "MongoDB cleanup failed after webhook index initialization failure ({}).",
+                    type(cleanup_error).__name__,
+                )
+            raise
         except asyncio.TimeoutError:
             logger.warning("MongoDB ping timed out (check Atlas IP whitelist / network). Backend will run in degraded mode.")
         except Exception as e:
-            logger.error(f"Could not connect to MongoDB: {str(e)}. Backend will run in degraded mode.")
+            logger.error(
+                "Could not connect to MongoDB ({}). Backend will run in degraded mode.",
+                type(e).__name__,
+            )
 
     async def close_mongo_connection(self):
         client = self.client
         if client is None:
             self.db = None
+            self.webhook_index_ready = False
             return
 
         logger.info("Closing MongoDB connection...")
@@ -121,6 +140,7 @@ class MongoDB:
         finally:
             self.client = None
             self.db = None
+            self.webhook_index_ready = False
         logger.info("MongoDB connection closed.")
 
     async def verify_connection(self) -> bool:
@@ -156,14 +176,22 @@ class MongoDB:
         this updates the existing deployment record for that repository rather than
         creating duplicate records.
         """
+        from app.services.task_persistence import serialize_task_for_persistence
+
+        try:
+            data = serialize_task_for_persistence(deployment_data)
+        except Exception as e:
+            logger.error(
+                "Refusing to persist an invalid task snapshot ({}).",
+                type(e).__name__,
+            )
+            return False
+
         if self.db is None:
             await self.connect_to_mongo()
-        
+
         try:
             import re
-            # Underscore-prefixed keys are in-memory only (GitHub token, workspace path);
-            # never write them to the database.
-            data = {k: v for k, v in deployment_data.items() if not str(k).startswith("_")}
             # Clean up non-serializable objects (like datetime)
             if "start_time" in data and isinstance(data["start_time"], datetime.datetime):
                 data["start_time"] = data["start_time"].isoformat()
@@ -200,16 +228,24 @@ class MongoDB:
                     ]
                 }
                 
-                # If user_id is provided, match user's repo record first
-                if user_id and user_id not in ("anonymous", "None", ""):
-                    existing_doc = await self.db.deployments.find_one({
-                        **repo_filter,
-                        "user_id": user_id
-                    })
-                
-                # Fallback to general repo match if not found by user_id
-                if not existing_doc:
-                    existing_doc = await self.db.deployments.find_one(repo_filter)
+                owner_filter = (
+                    {"user_id": user_id}
+                    if user_id
+                    else {
+                        "$or": [
+                            {"user_id": {"$exists": False}},
+                            {"user_id": None},
+                            {"user_id": ""},
+                        ]
+                    }
+                )
+                existing_doc = await self.db.deployments.find_one({
+                    "$and": [repo_filter, owner_filter]
+                })
+
+            if existing_doc and existing_doc.get("user_id") != user_id:
+                logger.error("Refusing to overwrite a deployment record owned by another user.")
+                return False
 
             now = datetime.datetime.now()
 
@@ -268,7 +304,10 @@ class MongoDB:
 
             return True
         except Exception as e:
-            logger.error(f"Error storing deployment data: {e}")
+            logger.error(
+                "Error storing sanitized deployment data ({}).",
+                type(e).__name__,
+            )
             return False
 
     async def get_deployment_by_id(self, task_id: str) -> Optional[dict]:
@@ -344,7 +383,10 @@ class MongoDB:
         Initializes necessary indexes for collections:
         - processed_webhooks: unique index on svix_id, TTL index on created_at (retention: 24h = 86400s)
         """
+        self.webhook_index_ready = False
         if self.db is None:
+            if settings.ENVIRONMENT == "production":
+                raise WebhookIndexInitializationError("MongoDB is unavailable for webhook index initialization.")
             return
         try:
             import pymongo
@@ -359,10 +401,16 @@ class MongoDB:
                 expireAfterSeconds=86400,
                 name="idx_created_at_ttl"
             )
+            self.webhook_index_ready = True
             logger.info("MongoDB indexes verified/created successfully.")
         except Exception as e:
-            logger.warning(f"Could not initialize MongoDB indexes: {e}")
-
+            self.webhook_index_ready = False
+            if settings.ENVIRONMENT == "production":
+                logger.error("Required MongoDB webhook indexes failed to initialize ({}).", type(e).__name__)
+                raise WebhookIndexInitializationError(
+                    "Required MongoDB webhook indexes could not be initialized."
+                ) from e
+            logger.warning("Could not initialize MongoDB indexes ({}).", type(e).__name__)
 db = MongoDB()
 
 async def get_database():

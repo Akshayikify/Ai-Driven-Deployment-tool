@@ -1,9 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from app.db.mongodb import get_database
+from app.core.security import get_current_admin
+from app.core.config import settings
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel, EmailStr
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 router = APIRouter()
 
@@ -12,10 +14,17 @@ class UserSchema(BaseModel):
     email: EmailStr
     full_name: Optional[str] = None
     role: str = "user"
-    created_at: datetime = datetime.utcnow()
+    created_at: datetime = datetime.now(timezone.utc)
 
 @router.get("/status")
-async def get_db_status(db: AsyncIOMotorDatabase = Depends(get_database)):
+async def get_db_status(
+    db: AsyncIOMotorDatabase = Depends(get_database),
+    admin: str = Depends(get_current_admin),
+):
+    """
+    Database status endpoint. Restricted strictly to administrators.
+    Does not expose sensitive internal collections or errors to unauthorized callers.
+    """
     if db is None:
         return {"connected": False, "message": "MongoDB is not connected."}
     
@@ -23,7 +32,7 @@ async def get_db_status(db: AsyncIOMotorDatabase = Depends(get_database)):
         # Ping the database
         await db.client.admin.command('ping')
         
-        # Get some stats
+        # Get stats (admin only)
         collections = await db.list_collection_names()
         
         return {
@@ -36,7 +45,21 @@ async def get_db_status(db: AsyncIOMotorDatabase = Depends(get_database)):
         return {"connected": False, "message": f"Connection error: {str(e)}"}
 
 @router.post("/seed-test-user")
-async def seed_test_user(db: AsyncIOMotorDatabase = Depends(get_database)):
+async def seed_test_user(
+    db: AsyncIOMotorDatabase = Depends(get_database),
+    admin: str = Depends(get_current_admin),
+):
+    """
+    Test user seeding endpoint.
+    Disabled in production configuration to prevent unintended state manipulation.
+    When enabled in development mode, requires administrative privileges.
+    """
+    if settings.ENVIRONMENT == "production":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Test user seeding is strictly disabled in production environments."
+        )
+
     if db is None:
         raise HTTPException(status_code=500, detail="Database not initialized")
     
@@ -45,7 +68,7 @@ async def seed_test_user(db: AsyncIOMotorDatabase = Depends(get_database)):
         "email": "admin@autodeploy.ai",
         "full_name": "System Administrator",
         "role": "admin",
-        "created_at": datetime.utcnow()
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
     
     try:
@@ -63,7 +86,10 @@ async def seed_test_user(db: AsyncIOMotorDatabase = Depends(get_database)):
         raise HTTPException(status_code=500, detail=f"Failed to store user data: {str(e)}")
 
 @router.get("/users", response_model=List[dict])
-async def get_all_users(db: AsyncIOMotorDatabase = Depends(get_database)):
+async def get_all_users(
+    db: AsyncIOMotorDatabase = Depends(get_database),
+    admin: str = Depends(get_current_admin),
+):
     if db is None:
         raise HTTPException(status_code=500, detail="Database not initialized")
     
