@@ -154,6 +154,7 @@ jobs:
             -e CLERK_ISSUER=https://trusted.clerk.example.com \
             -e CLERK_JWKS_URL=https://trusted.clerk.example.com/.well-known/jwks.json \
             -e CLERK_WEBHOOK_SECRET=smoke-test-webhook-secret-value-32-chars \
+            -e CORS_ORIGINS=https://smoke-test.example.invalid \
             -e APPS_BASE_DOMAIN=apps.example.com \
             -e APPS_TLS_SECRET_NAME=smoke-test-tls \
             -e DEBUG=false \
@@ -225,7 +226,10 @@ jobs:
           printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
       - name: Check v1.1.0 release tag
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          inputs.publish_release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -307,7 +311,10 @@ jobs:
           echo "- **Image Digest:** \`$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish v1.1.0 release tag
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          inputs.publish_release
         run: |
           docker tag "$IMAGE_COMMIT_TAG" "$IMAGE_RELEASE_TAG"
           docker push "$IMAGE_RELEASE_TAG"
