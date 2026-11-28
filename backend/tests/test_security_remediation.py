@@ -1287,11 +1287,11 @@ class TestMinikubeOwnershipEnforcement(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(os.path.exists(os.path.dirname(temporary_paths[0])))
         self.assertRegex(
             os.path.basename(temporary_paths[0]),
-            r"credential-[0-9a-f]{32}\.json",
+            r"credential-[a-z0-9]+\.json",
         )
         self.assertRegex(
             os.path.basename(os.path.dirname(temporary_paths[0])),
-            r"autodeploy-ghcr-[0-9a-f]{32}",
+            r"autodeploy-ghcr-[a-z0-9]+",
         )
         self.assertEqual(run_command.await_count, 3)
         for command_call in run_command.await_args_list:
@@ -1612,6 +1612,33 @@ class TestMinikubeOwnershipEnforcement(unittest.IsolatedAsyncioTestCase):
                 with secure_directory.create_file(".json"):
                     created.append(secure_directory.files[-1])
         self.assertNotEqual(created[0], created[1])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX exclusive-create check requires a POSIX host.")
+    def test_posix_temporary_file_creation_retries_exclusive_name_collision(self):
+        from app.services import minikube_deployment_manager as minikube
+
+        with minikube._SecureTemporaryDirectory() as secure_directory:
+            with patch.object(
+                minikube.tempfile,
+                "_get_candidate_names",
+                side_effect=[
+                    iter(("collision",)),
+                    iter(("collision", "unique")),
+                ],
+            ) as candidate_names:
+                with secure_directory.create_file(".json") as first_file:
+                    first_path = secure_directory.files[-1]
+                    first_file.write("first")
+                with secure_directory.create_file(".json") as second_file:
+                    second_path = secure_directory.files[-1]
+                    second_file.write("second")
+
+            self.assertEqual(candidate_names.call_count, 2)
+            self.assertNotEqual(first_path, second_path)
+            self.assertTrue(first_path.endswith("credential-collision.json"))
+            self.assertTrue(second_path.endswith("credential-unique.json"))
+            with open(first_path, encoding="utf-8") as first_file:
+                self.assertEqual(first_file.read(), "first")
 
     async def test_ghcr_secret_deletion_uses_ownership_and_preconditions(self):
         from app.services import minikube_deployment_manager as minikube
