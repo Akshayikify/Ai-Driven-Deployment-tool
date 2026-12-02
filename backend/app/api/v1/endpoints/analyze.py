@@ -394,7 +394,12 @@ async def analyze_repo_task(
         # 1. Clone
         task_manager.update_task(task_id, "cloning")
         t0 = time.time()
-        workspace = repo_service.clone_repository(repo_url, branch, token=github_token)
+        workspace = repo_service.clone_repository(
+            repo_url,
+            branch,
+            token=github_token,
+            owner_id=task_id,
+        )
         t_clone = time.time() - t0
         
         if not workspace:
@@ -484,10 +489,16 @@ async def analyze_repo_task(
 
             # Store workspace path and github_token on the task so the
             # confirm-push endpoint can resume the pipeline later.
-            task_manager.tasks[task_id]["_workspace"] = workspace
-            task_manager.tasks[task_id]["_github_token"] = github_token
-            task_manager.tasks[task_id]["_repo_url"] = repo_url
-            task_manager.tasks[task_id]["_findings"] = {
+            task = task_manager.tasks[task_id]
+            task["workspace_id"] = repo_service.workspace_id_for_owner(
+                workspace,
+                task_id,
+            )
+            task["_confirmation_persisted"] = False
+            task["_workspace"] = workspace
+            task["_github_token"] = github_token
+            task["_repo_url"] = repo_url
+            task["_findings"] = {
                 "language": findings.get("language"),
                 "estimated_duration": findings.get("estimated_duration"),
             }
@@ -498,6 +509,28 @@ async def analyze_repo_task(
                 "awaiting_push_confirmation",
                 security_report=security_report.model_dump(),
             )
+            if not await task_manager.persist_task_now(task_id):
+                logger.error(
+                    "Task {} could not save its push-confirmation checkpoint.",
+                    task_id,
+                )
+                task.pop("workspace_id", None)
+                task.pop("_workspace", None)
+                task.pop("_github_token", None)
+                try:
+                    repo_service.cleanup_workspace(workspace, owner_id=task_id)
+                except Exception as cleanup_error:
+                    logger.critical(
+                        "Analysis workspace cleanup failed for task {} ({}).",
+                        task_id,
+                        type(cleanup_error).__name__,
+                    )
+                task_manager.update_task(
+                    task_id,
+                    "failed",
+                    message="Could not safely save push-confirmation state.",
+                )
+                return
             # Background task ends here; the confirm-push endpoint resumes it.
             return
 
@@ -526,13 +559,17 @@ async def analyze_repo_task(
             task_manager.update_task(task_id, "pushing")
             logger.info(f"Task {task_id}: Attempting to push changes...")
             t0_push = time.time()
-            pushed_sha = repo_service.push_changes(workspace)
+            pushed_sha = repo_service.push_changes(
+                workspace,
+                token=github_token,
+                owner_id=task_id,
+            )
             t_push = time.time() - t0_push
             if not pushed_sha:
                 raise RuntimeError("Could not push the generated deployment files to GitHub.")
 
         # 5. Cleanup
-        repo_service.cleanup_workspace(workspace)
+        repo_service.cleanup_workspace(workspace, owner_id=task_id)
         
         # Log Timing Summary
         summary_msg = (
@@ -585,12 +622,58 @@ async def analyze_repo_task(
         # Ensure cleanup on failure
         try:
             if 'workspace' in locals() and workspace:
-                repo_service.cleanup_workspace(workspace)
-        except Exception:
-            pass
+                repo_service.cleanup_workspace(workspace, owner_id=task_id)
+        except Exception as cleanup_error:
+            logger.critical(
+                "Analysis workspace cleanup failed for task {} ({}).",
+                task_id,
+                type(cleanup_error).__name__,
+            )
 
 
-async def _resume_push(task_id: str, app_id: str, owner_id: str):
+def _resolve_push_workspace(task: dict, task_id: str) -> Optional[str]:
+    try:
+        workspace = task.get("_workspace")
+        if workspace:
+            resolved_id = repo_service.workspace_id_for_owner(
+                workspace,
+                task_id,
+            )
+            persisted_id = task.get("workspace_id")
+            if persisted_id is not None and persisted_id != resolved_id:
+                raise PermissionError("Workspace ID does not match the task.")
+        else:
+            workspace = repo_service.resolve_workspace_for_owner(
+                task_id,
+                task.get("workspace_id"),
+            )
+            if workspace:
+                resolved_id = repo_service.workspace_id_for_owner(
+                    workspace,
+                    task_id,
+                )
+                task["workspace_id"] = resolved_id
+        if workspace:
+            task["_workspace"] = workspace
+        return workspace
+    except Exception as error:
+        logger.warning(
+            "Task {} workspace recovery refused ({}).",
+            task_id,
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail="Task workspace is unavailable or invalid.",
+        ) from None
+
+
+async def _resume_push(
+    task_id: str,
+    app_id: str,
+    owner_id: str,
+    claim_id: Optional[str] = None,
+):
     """
     Resumes the deployment pipeline after the user confirms the security push.
     Called by the /confirm-push endpoint as a background task.
@@ -599,36 +682,99 @@ async def _resume_push(task_id: str, app_id: str, owner_id: str):
     if not task:
         logger.error("Confirm-push task was not found.")
         return
+    if (
+        task.get("_push_confirmation_action") != "confirm"
+        or not claim_id
+        or task.get("_push_confirmation_claim_id") != claim_id
+    ):
+        logger.error("Confirm-push task refused without an explicit confirmation.")
+        return
     try:
         _require_task_identity(task, app_id, owner_id)
     except HTTPException:
         logger.error("Confirm-push task refused because its server identity is inconsistent.")
+        task.pop("_github_token", None)
+        task.pop("_push_confirmation_claim_id", None)
+        task.pop("push_confirmation_state", None)
+        from app.db.mongodb import db
+        await db.release_push_confirmation_claim(task_id, claim_id)
+        task_manager.release_push_confirmation(task_id, "confirm")
         return
 
     import time
-    workspace    = task.get("_workspace")
+    try:
+        workspace = _resolve_push_workspace(task, task_id)
+    except HTTPException:
+        from app.db.mongodb import db
+        await db.release_push_confirmation_claim(task_id, claim_id)
+        task_manager.update_task(
+            task_id,
+            "failed",
+            message="Workspace is not available for push.",
+        )
+        task.pop("workspace_id", None)
+        task.pop("_github_token", None)
+        task_manager.complete_push_confirmation(task_id, "confirm")
+        return
     github_token = task.get("_github_token")
     repo_url     = task.get("_repo_url", task.get("repo_url", ""))
     meta         = task.get("_findings", {})
 
     if not workspace:
         logger.error(f"confirm-push: no workspace stored for task {task_id}.")
+        from app.db.mongodb import db
+        await db.release_push_confirmation_claim(task_id, claim_id)
+        task.pop("workspace_id", None)
         task_manager.update_task(task_id, "failed", message="Workspace not available for push.")
+        task.pop("_github_token", None)
+        task_manager.complete_push_confirmation(task_id, "confirm")
         return
 
     try:
+        from app.db.mongodb import db
+
+        if not await db.begin_confirmed_push(
+            task_id,
+            app_id,
+            owner_id,
+            claim_id,
+        ):
+            logger.warning(
+                "Task {} push worker no longer owns its MongoDB confirmation claim.",
+                task_id,
+            )
+            task.pop("_github_token", None)
+            task.pop("_push_confirmation_claim_id", None)
+            task.pop("push_confirmation_state", None)
+            await db.release_push_confirmation_claim(task_id, claim_id)
+            task_manager.release_push_confirmation(task_id, "confirm")
+            return
+
+        task["push_confirmation_state"] = "confirmed"
+        task_manager.update_task(
+            task_id,
+            "pushing",
+            push_confirmation_state="confirmed",
+            _sync_to_mongo=False,
+        )
+
         t_push = 0
         pushed_sha = None
         if github_token:
-            task_manager.update_task(task_id, "pushing")
             logger.info(f"Task {task_id}: User confirmed push — pushing changes to GitHub...")
             t0_push = time.time()
-            pushed_sha = repo_service.push_changes(workspace)
+            pushed_sha = repo_service.push_changes(
+                workspace,
+                token=github_token,
+                owner_id=task_id,
+            )
             t_push = time.time() - t0_push
             if not pushed_sha:
                 raise RuntimeError("Could not push the generated deployment files to GitHub.")
 
-        repo_service.cleanup_workspace(workspace)
+        repo_service.cleanup_workspace(workspace, owner_id=task_id)
+        task["_workspace"] = None
+        task.pop("workspace_id", None)
 
         if github_token:
             import asyncio
@@ -651,6 +797,11 @@ async def _resume_push(task_id: str, app_id: str, owner_id: str):
             if meta.get("language"):           update_kwargs["language"] = meta["language"]
             if meta.get("estimated_duration"): update_kwargs["estimated_duration"] = meta["estimated_duration"]
             task_manager.update_task(task_id, **update_kwargs)
+            if not await task_manager.persist_task_now(task_id):
+                logger.error(
+                    "Task {} ready-to-deploy state could not be persisted after cleanup.",
+                    task_id,
+                )
 
     except Exception as e:
         logger.error("Confirm-push task {} failed with {}.", task_id, type(e).__name__)
@@ -661,9 +812,19 @@ async def _resume_push(task_id: str, app_id: str, owner_id: str):
         )
         try:
             if workspace:
-                repo_service.cleanup_workspace(workspace)
-        except Exception:
-            pass
+                repo_service.cleanup_workspace(workspace, owner_id=task_id)
+        except Exception as cleanup_error:
+            logger.critical(
+                "Confirm-push workspace cleanup failed for task {} ({}).",
+                task_id,
+                type(cleanup_error).__name__,
+            )
+    finally:
+        stored_task = task_manager.tasks.get(task_id)
+        if stored_task:
+            stored_task.pop("_github_token", None)
+            stored_task.pop("_push_confirmation_claim_id", None)
+            task_manager.complete_push_confirmation(task_id, "confirm")
 
 @router.post("/analyze")
 async def start_analysis(
@@ -739,7 +900,7 @@ async def confirm_push(
         # Fallback to MongoDB if server was restarted
         from app.db.mongodb import db
         mongo_task = await db.get_deployment_by_id(task_id)
-        if mongo_task and mongo_task.get("status") == "awaiting_push_confirmation":
+        if mongo_task:
             resolved_task_id = mongo_task.get("id") or task_id
             task_manager.tasks[resolved_task_id] = mongo_task
             task_id = resolved_task_id
@@ -751,25 +912,98 @@ async def confirm_push(
     _require_task_owner(task, current_user, is_admin is True, "confirm")
     app_id, owner_id = _require_task_identity(task)
 
+    if task.get("push_confirmation_state") == "cancelled":
+        raise HTTPException(status_code=409, detail="Push confirmation was cancelled.")
+    if (
+        task.get("push_confirmation_state") == "confirmed"
+        and task.get("status") != "awaiting_push_confirmation"
+    ):
+        return {
+            "status": "resuming",
+            "message": "Push confirmation was already accepted; no duplicate push was started.",
+        }
     if task.get("status") != "awaiting_push_confirmation":
         raise HTTPException(
             status_code=400,
             detail=f"Task is not awaiting confirmation (current status: {task.get('status')})."
         )
 
-    # Auto-recover workspace and token if missing from restart
-    if not task.get("_workspace"):
-        repo_url = task.get("_repo_url", task.get("repo_url", ""))
-        if repo_url:
-            repo_name = repo_url.rstrip("/").replace(".git", "").split("/")[-1]
-            candidate = os.path.join(repo_service.base_temp_dir, repo_name)
-            if os.path.exists(candidate):
-                task["_workspace"] = candidate
-    if not task.get("_github_token") and task.get("user_id"):
-        task["_github_token"] = await fetch_github_token(task["user_id"])
+    claim = task_manager.claim_push_confirmation(task_id, "confirm")
+    if claim in {"already_claimed", "already_completed"}:
+        return {
+            "status": "resuming",
+            "message": "Push confirmation is already being processed.",
+        }
+    if claim == "conflict":
+        raise HTTPException(status_code=409, detail="A different push action is already in progress.")
+    if claim != "claimed":
+        raise HTTPException(
+            status_code=409,
+            detail="Task is not safely recoverable for push confirmation.",
+        )
+
+    claim_id = uuid.uuid4().hex
+    from app.db.mongodb import db
+
+    if not await db.claim_push_confirmation(
+        task_id,
+        app_id,
+        owner_id,
+        "confirm",
+        claim_id,
+    ):
+        task_manager.release_push_confirmation(task_id, "confirm")
+        raise HTTPException(
+            status_code=409,
+            detail="Push confirmation is already being processed or is not recoverable.",
+        )
+
+    try:
+        workspace = _resolve_push_workspace(task, task_id)
+        if not workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Task workspace is unavailable or invalid.",
+            )
+    except HTTPException:
+        await db.release_push_confirmation_claim(task_id, claim_id)
+        task_manager.release_push_confirmation(task_id, "confirm")
+        raise
+
+    try:
+        if not task.get("_github_token") and task.get("user_id"):
+            task["_github_token"] = await fetch_github_token(task["user_id"])
+    except Exception:
+        from app.db.mongodb import db
+        await db.release_push_confirmation_claim(task_id, claim_id)
+        task.pop("_github_token", None)
+        task_manager.release_push_confirmation(task_id, "confirm")
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub credentials could not be fetched; please retry confirmation.",
+        ) from None
 
     logger.info(f"Task {task_id}: User confirmed push despite security findings. Resuming pipeline.")
-    background_tasks.add_task(_resume_push, task_id, app_id, owner_id)
+    task["push_confirmation_state"] = "confirmed"
+    task["_push_confirmation_claim_id"] = claim_id
+    try:
+        background_tasks.add_task(
+            _resume_push,
+            task_id,
+            app_id,
+            owner_id,
+            claim_id,
+        )
+    except Exception:
+        task.pop("push_confirmation_state", None)
+        task.pop("_push_confirmation_claim_id", None)
+        await db.release_push_confirmation_claim(task_id, claim_id)
+        task_manager.release_push_confirmation(task_id, "confirm")
+        task.pop("_github_token", None)
+        raise HTTPException(
+            status_code=500,
+            detail="Push confirmation could not be scheduled.",
+        ) from None
     return {"status": "resuming", "message": "Push confirmed. Deployment pipeline is resuming."}
 
 
@@ -788,7 +1022,7 @@ async def cancel_push(
     if not task:
         from app.db.mongodb import db
         mongo_task = await db.get_deployment_by_id(task_id)
-        if mongo_task and mongo_task.get("status") == "awaiting_push_confirmation":
+        if mongo_task:
             resolved_task_id = mongo_task.get("id") or task_id
             task_manager.tasks[resolved_task_id] = mongo_task
             task_id = resolved_task_id
@@ -798,41 +1032,130 @@ async def cancel_push(
         raise HTTPException(status_code=404, detail="Task not found.")
 
     _require_task_owner(task, current_user, is_admin is True, "cancel")
-    _require_task_identity(task)
+    app_id, owner_id = _require_task_identity(task)
 
+    if task.get("push_confirmation_state") == "cancelled":
+        workspace = _resolve_push_workspace(task, task_id)
+        previous_workspace_id = task.get("workspace_id")
+        if workspace:
+            try:
+                repo_service.cleanup_workspace(workspace, owner_id=task_id)
+            except Exception as cleanup_error:
+                logger.error(
+                    "Cancel-push cleanup retry failed for task {} ({}).",
+                    task_id,
+                    type(cleanup_error).__name__,
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail="Temporary workspace cleanup failed; cancellation remains in progress.",
+                ) from None
+        task["_workspace"] = None
+        task.pop("workspace_id", None)
+        if previous_workspace_id and not await task_manager.persist_task_now(task_id):
+            task["workspace_id"] = previous_workspace_id
+            raise HTTPException(
+                status_code=503,
+                detail="Cancellation state could not be persisted; please retry.",
+            ) from None
+        task["_cancellation_persisted"] = True
+        return {"status": "cancelled", "message": "Push was already cancelled."}
+    if task.get("push_confirmation_state") == "confirmed":
+        raise HTTPException(status_code=409, detail="Push confirmation was already accepted.")
     if task.get("status") != "awaiting_push_confirmation":
         raise HTTPException(
             status_code=400,
             detail=f"Task is not awaiting confirmation (current status: {task.get('status')})."
         )
 
-    workspace = task.get("_workspace")
-    if not workspace:
-        repo_url = task.get("_repo_url", task.get("repo_url", ""))
-        if repo_url:
-            repo_name = repo_url.rstrip("/").replace(".git", "").split("/")[-1]
-            candidate = os.path.join(repo_service.base_temp_dir, repo_name)
-            if os.path.exists(candidate):
-                workspace = candidate
+    claim = task_manager.claim_push_confirmation(task_id, "cancel")
+    if claim == "already_completed":
+        return {"status": "cancelled", "message": "Push was already cancelled."}
+    if claim == "already_claimed":
+        return {"status": "cancelling", "message": "Cancellation is already in progress."}
+    if claim != "claimed":
+        raise HTTPException(
+            status_code=409,
+            detail="Task is not safely recoverable for cancellation.",
+        )
 
-    if workspace:
-        try:
-            repo_service.cleanup_workspace(workspace)
-        except Exception as e:
-            logger.warning(
-                "Cancel-push cleanup failed for task {} ({}).",
-                task_id,
-                type(e).__name__,
+    try:
+        workspace = _resolve_push_workspace(task, task_id)
+        if not workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Task workspace is unavailable or invalid.",
             )
+    except HTTPException:
+        task_manager.release_push_confirmation(task_id, "cancel")
+        raise
 
-    # Update to a neutral 'cancelled' state — not stored in MongoDB
+    claim_id = uuid.uuid4().hex
+    from app.db.mongodb import db
+
+    if not await db.claim_push_confirmation(
+        task_id,
+        task.get("app_id", ""),
+        task.get("user_id", ""),
+        "cancel",
+        claim_id,
+    ):
+        task_manager.release_push_confirmation(task_id, "cancel")
+        raise HTTPException(
+            status_code=409,
+            detail="Push cancellation is already being processed or is not recoverable.",
+        )
+
+    if not await db.complete_push_cancellation(
+        task_id,
+        app_id,
+        owner_id,
+        claim_id,
+    ):
+        await db.release_push_confirmation_claim(task_id, claim_id)
+        task_manager.release_push_confirmation(task_id, "cancel")
+        raise HTTPException(
+            status_code=409,
+            detail="Push cancellation could not claim the task state.",
+        )
+
     task["status"] = "security_warning"
+    task["push_confirmation_state"] = "cancelled"
+    task["_cancellation_persisted"] = False
     task["current_message"] = (
         "❌ Push cancelled by user. Security findings were not resolved. "
         "Fix the issues and re-deploy to proceed."
     )
+    task["_workspace"] = workspace
+    task.pop("_github_token", None)
+    workspace_id = task.get("workspace_id")
+    try:
+        repo_service.cleanup_workspace(workspace, owner_id=task_id)
+    except Exception as cleanup_error:
+        task_manager.complete_push_confirmation(task_id, "cancel")
+        logger.error(
+            "Cancel-push cleanup failed for task {} ({}).",
+            task_id,
+            type(cleanup_error).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Cancellation was recorded, but temporary workspace cleanup failed; retry cancellation.",
+        ) from None
+
     task["_workspace"] = None
-    logger.info(f"Task {task_id}: User cancelled push. Workspace cleaned up.")
+    task.pop("workspace_id", None)
+    logger.info("Task {}: User cancelled push. Workspace cleanup completed.", task_id)
+    if not await task_manager.persist_task_now(task_id):
+        if workspace_id:
+            task["workspace_id"] = workspace_id
+        task_manager.complete_push_confirmation(task_id, "cancel")
+        raise HTTPException(
+            status_code=503,
+            detail="Workspace was cleaned, but the cancellation state could not be persisted.",
+        ) from None
+    task["_cancellation_persisted"] = True
+    task_manager.complete_push_confirmation(task_id, "cancel")
     return {"status": "cancelled", "message": "Push cancelled. Workspace cleaned up."}
 
 

@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 from typing import Any, Optional
 
 from app.services.security_scanner import redact_sensitive_content
@@ -6,6 +7,8 @@ from app.services.security_scanner import redact_sensitive_content
 
 _TASK_STRING_FIELDS = frozenset({
     "id",
+    "workspace_id",
+    "push_confirmation_state",
     "user_id",
     "app_id",
     "created_at",
@@ -164,6 +167,26 @@ def serialize_task_for_persistence(task: dict) -> dict:
     """Build the explicit, sanitized MongoDB representation of an in-memory task."""
     if not isinstance(task, dict):
         raise ValueError("Task persistence requires a dictionary.")
+
+    workspace_id = task.get("workspace_id")
+    if workspace_id is not None:
+        if not isinstance(workspace_id, str) or not re.fullmatch(
+            r"[0-9a-f]{32}", workspace_id
+        ):
+            raise ValueError("Task persistence requires a valid workspace ID.")
+    elif task.get("status") == "awaiting_push_confirmation":
+        raise ValueError("Paused tasks require a workspace ID.")
+    if task.get("status") == "awaiting_push_confirmation" and not isinstance(
+        task.get("id"), str
+    ):
+        raise ValueError("Paused tasks require a task ID.")
+
+    push_confirmation_state = task.get("push_confirmation_state")
+    if push_confirmation_state is not None and push_confirmation_state not in {
+        "confirmed",
+        "cancelled",
+    }:
+        raise ValueError("Task persistence received an invalid confirmation state.")
 
     result = {
         key: redact_sensitive_content(task[key])

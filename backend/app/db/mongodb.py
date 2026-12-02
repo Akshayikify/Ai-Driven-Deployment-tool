@@ -15,6 +15,7 @@ _STATIC_DNS_FALLBACKS = {
     "openrouter.ai": "104.18.2.115",
 }
 _dns_cache = {}
+_PUSH_CONFIRMATION_CLAIM_LEASE_SECONDS = 300
 
 try:
     _custom_resolver = dns.resolver.Resolver()
@@ -205,21 +206,28 @@ class MongoDB:
             if norm_key:
                 data["normalized_repo_url"] = norm_key
 
-            # Find existing deployment for this repo or task_id
+            paused_for_confirmation = (
+                data.get("status") == "awaiting_push_confirmation"
+            )
+
+            # Paused tasks must remain addressable by their own task ID. A
+            # repository-level upsert could overwrite another concurrent task.
             existing_doc = None
 
-            # 1. First, check if a document exists with this task ID or previous task IDs
             if task_id:
-                existing_doc = await self.db.deployments.find_one({
-                    "$or": [
-                        {"id": task_id},
-                        {"task_id": task_id},
-                        {"previous_task_ids": task_id}
-                    ]
-                })
+                existing_doc = await self.db.deployments.find_one({"id": task_id})
+                if not existing_doc:
+                    existing_doc = await self.db.deployments.find_one(
+                        {"task_id": task_id}
+                    )
+                if not existing_doc and not paused_for_confirmation:
+                    existing_doc = await self.db.deployments.find_one({
+                        "previous_task_ids": task_id
+                    })
 
-            # 2. If not found by ID, match by repository URL so re-tests update the same record
-            if not existing_doc and clean_url:
+            # Re-tests may reuse a repository record, except when creating the
+            # durable user-confirmation checkpoint for a specific task.
+            if not existing_doc and clean_url and not paused_for_confirmation:
                 regex_pattern = f"^{re.escape(clean_url)}(\\.git)?/?$"
                 repo_filter = {
                     "$or": [
@@ -243,6 +251,14 @@ class MongoDB:
                     "$and": [repo_filter, owner_filter]
                 })
 
+            if (
+                existing_doc
+                and not paused_for_confirmation
+                and existing_doc.get("status") == "awaiting_push_confirmation"
+                and existing_doc.get("id") != task_id
+            ):
+                existing_doc = None
+
             if existing_doc and existing_doc.get("user_id") != user_id:
                 logger.error("Refusing to overwrite a deployment record owned by another user.")
                 return False
@@ -262,6 +278,11 @@ class MongoDB:
                     update_set["normalized_repo_url"] = norm_key
 
                 update_ops = {"$set": update_set}
+                if (
+                    data.get("status") != "awaiting_push_confirmation"
+                    and "workspace_id" not in data
+                ):
+                    update_ops["$unset"] = {"workspace_id": ""}
                 
                 # Keep historical task IDs so queries by any previous task_id resolve
                 if old_id and old_id != task_id:
@@ -287,7 +308,9 @@ class MongoDB:
                     update_set["normalized_repo_url"] = norm_key
                 
                 created_at_val = update_set.pop("created_at", None) or now.isoformat()
-                upsert_query = {"id": task_id} if task_id else {"normalized_repo_url": norm_key}
+                # MongoDB's _id uniqueness also prevents simultaneous first
+                # writes for one task from creating duplicate task records.
+                upsert_query = {"_id": task_id} if task_id else {"normalized_repo_url": norm_key}
                 await self.db.deployments.update_one(
                     upsert_query,
                     {
@@ -319,13 +342,13 @@ class MongoDB:
         if self.db is None:
             await self.connect_to_mongo()
         try:
-            doc = await self.db.deployments.find_one({
-                "$or": [
-                    {"id": task_id},
-                    {"task_id": task_id},
+            doc = await self.db.deployments.find_one({"id": task_id})
+            if not doc:
+                doc = await self.db.deployments.find_one({"task_id": task_id})
+            if not doc:
+                doc = await self.db.deployments.find_one(
                     {"previous_task_ids": task_id}
-                ]
-            })
+                )
             if doc:
                 doc.pop("_id", None)   # strip non-serializable ObjectId
                 return doc
@@ -333,6 +356,209 @@ class MongoDB:
         except Exception as e:
             logger.error(f"Error fetching deployment {task_id} from MongoDB: {e}")
             return None
+
+    async def claim_push_confirmation(
+        self,
+        task_id: str,
+        app_id: str,
+        user_id: str,
+        action: str,
+        claim_id: str,
+    ) -> bool:
+        """Atomically claim a paused task action across backend processes."""
+        if action not in {"confirm", "cancel"}:
+            return False
+        if self.db is None:
+            await self.connect_to_mongo()
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        try:
+            if await self._has_unique_task_record(task_id) is not True:
+                logger.error(
+                    "Refusing push confirmation for task {} with missing or duplicate MongoDB records.",
+                    task_id,
+                )
+                return False
+            result = await self.db.deployments.update_one(
+                {
+                    "id": task_id,
+                    "app_id": app_id,
+                    "user_id": user_id,
+                    "status": "awaiting_push_confirmation",
+                    "$or": [
+                        {"confirmation_claim_id": {"$exists": False}},
+                        {"confirmation_claim_expires_at": {"$lte": now}},
+                    ],
+                },
+                {
+                    "$set": {
+                        "confirmation_claim_id": claim_id,
+                        "confirmation_claim_action": action,
+                        "confirmation_claim_expires_at": now
+                        + datetime.timedelta(
+                            seconds=_PUSH_CONFIRMATION_CLAIM_LEASE_SECONDS
+                        ),
+                    }
+                },
+            )
+            return result.modified_count == 1
+        except Exception as error:
+            logger.error(
+                "Could not atomically claim push confirmation for task {} ({}).",
+                task_id,
+                type(error).__name__,
+            )
+            return False
+
+    async def release_push_confirmation_claim(
+        self,
+        task_id: str,
+        claim_id: str,
+    ) -> bool:
+        if self.db is None:
+            await self.connect_to_mongo()
+        try:
+            if await self._has_unique_task_record(task_id) is not True:
+                return False
+            result = await self.db.deployments.update_one(
+                {
+                    "id": task_id,
+                    "status": "awaiting_push_confirmation",
+                    "confirmation_claim_id": claim_id,
+                },
+                {
+                    "$unset": {
+                        "confirmation_claim_id": "",
+                        "confirmation_claim_action": "",
+                        "confirmation_claim_expires_at": "",
+                    }
+                },
+            )
+            return result.modified_count == 1
+        except Exception as error:
+            logger.error(
+                "Could not release push confirmation claim for task {} ({}).",
+                task_id,
+                type(error).__name__,
+            )
+            return False
+
+    async def begin_confirmed_push(
+        self,
+        task_id: str,
+        app_id: str,
+        user_id: str,
+        claim_id: str,
+    ) -> bool:
+        """Atomically leave the paused state before any Git push can begin."""
+        if self.db is None:
+            await self.connect_to_mongo()
+        now = datetime.datetime.now(datetime.timezone.utc)
+        try:
+            if await self._has_unique_task_record(task_id) is not True:
+                logger.error(
+                    "Refusing to start push for task {} with missing or duplicate MongoDB records.",
+                    task_id,
+                )
+                return False
+            result = await self.db.deployments.update_one(
+                {
+                    "id": task_id,
+                    "app_id": app_id,
+                    "user_id": user_id,
+                    "status": "awaiting_push_confirmation",
+                    "confirmation_claim_id": claim_id,
+                    "confirmation_claim_action": "confirm",
+                    "confirmation_claim_expires_at": {"$gt": now},
+                },
+                {
+                    "$set": {
+                        "status": "pushing",
+                        "push_confirmation_state": "confirmed",
+                        "updated_at": now,
+                    },
+                    "$unset": {
+                        "confirmation_claim_id": "",
+                        "confirmation_claim_action": "",
+                        "confirmation_claim_expires_at": "",
+                    },
+                },
+            )
+            return result.modified_count == 1
+        except Exception as error:
+            logger.error(
+                "Could not start confirmed push for task {} ({}).",
+                task_id,
+                type(error).__name__,
+            )
+            return False
+
+    async def complete_push_cancellation(
+        self,
+        task_id: str,
+        app_id: str,
+        user_id: str,
+        claim_id: str,
+    ) -> bool:
+        """Durably make cancellation terminal while retaining workspace metadata."""
+        if self.db is None:
+            await self.connect_to_mongo()
+        now = datetime.datetime.now(datetime.timezone.utc)
+        try:
+            if await self._has_unique_task_record(task_id) is not True:
+                logger.error(
+                    "Refusing to cancel task {} with missing or duplicate MongoDB records.",
+                    task_id,
+                )
+                return False
+            result = await self.db.deployments.update_one(
+                {
+                    "id": task_id,
+                    "app_id": app_id,
+                    "user_id": user_id,
+                    "status": "awaiting_push_confirmation",
+                    "confirmation_claim_id": claim_id,
+                    "confirmation_claim_action": "cancel",
+                    "confirmation_claim_expires_at": {"$gt": now},
+                },
+                {
+                    "$set": {
+                        "status": "security_warning",
+                        "push_confirmation_state": "cancelled",
+                        "updated_at": now,
+                    },
+                    "$unset": {
+                        "confirmation_claim_id": "",
+                        "confirmation_claim_action": "",
+                        "confirmation_claim_expires_at": "",
+                    },
+                },
+            )
+            return result.modified_count == 1
+        except Exception as error:
+            logger.error(
+                "Could not complete push cancellation for task {} ({}).",
+                task_id,
+                type(error).__name__,
+            )
+            return False
+
+    async def _has_unique_task_record(self, task_id: str) -> bool:
+        """Fail closed unless exactly one deployment record has this task ID."""
+        try:
+            return (
+                await self.db.deployments.count_documents(
+                    {"id": task_id},
+                    limit=2,
+                )
+            ) == 1
+        except Exception as error:
+            logger.error(
+                "Could not verify unique MongoDB task record {} ({}).",
+                task_id,
+                type(error).__name__,
+            )
+            return False
 
     async def list_deployments(self, user_id: Optional[str] = None, limit: int = 50) -> list:
         """

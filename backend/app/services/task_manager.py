@@ -1,5 +1,7 @@
 from typing import Dict, Any, Optional
+import asyncio
 import datetime
+import threading
 from loguru import logger
 
 from app.services.task_persistence import serialize_task_for_persistence
@@ -11,12 +13,16 @@ class TaskManager:
         self.tasks: Dict[str, Any] = {}
         # Legacy alias map retained for compatibility with existing in-memory state.
         self.task_aliases: Dict[str, str] = {}
+        self._pending_persistence: Dict[str, set] = {}
+        self._persistence_lock = threading.Lock()
+        self._confirmation_lock = threading.Lock()
 
     def update_task(self, task_id: str, status: str, message: str = "", user_id: Optional[str] = None, **kwargs):
         """
         Updates the status of a specific task.
         Status options: 'cloning', 'analyzing', 'generating', 'pushing', 'building', 'deploying', 'completed', 'failed'
         """
+        sync_to_mongo = kwargs.pop("_sync_to_mongo", True)
         if task_id not in self.tasks:
             repo_url = kwargs.get("repo_url", "Unknown")
 
@@ -207,24 +213,150 @@ class TaskManager:
         
         # Async sync to MongoDB for analytics and history.
         # Skip storage if the task is in an advisory / pre-deployment state.
-        import asyncio
-        from app.db.mongodb import db
         _skip_statuses = {"security_warning", "awaiting_push_confirmation", "ready_to_deploy"}
-        if task.get("status") in _skip_statuses:
+        if not sync_to_mongo:
+            logger.debug("Task {}: MongoDB sync deferred to explicit lifecycle persistence.", task_id)
+        elif task.get("status") in _skip_statuses:
             logger.debug(
                 f"Task {task_id}: Skipping MongoDB sync — status is '{task.get('status')}' "
-                f"(transient/advisory state, not stored)."
+                f"(explicit lifecycle persistence is handled separately)."
             )
         else:
             try:
+                from app.db.mongodb import db
+
                 snapshot = serialize_task_for_persistence(task)
-                asyncio.create_task(db.store_deployment_data(snapshot))
+                persistence_task = asyncio.create_task(
+                    db.store_deployment_data(snapshot)
+                )
+                self._track_persistence_task(task_id, persistence_task)
             except Exception as e:
                 logger.warning(
                     "Failed to trigger MongoDB sync for task {} ({}).",
                     task_id,
                     type(e).__name__,
                 )
+
+    async def _store_task_snapshot(self, snapshot: dict) -> bool:
+        from app.db.mongodb import db
+
+        try:
+            stored = await db.store_deployment_data(snapshot)
+        except Exception as error:
+            logger.error(
+                "MongoDB task persistence failed for task {} ({}).",
+                snapshot.get("id", "<unknown>"),
+                type(error).__name__,
+            )
+            return False
+        return stored is True
+
+    def _track_persistence_task(self, task_id: str, persistence_task) -> None:
+        if not isinstance(persistence_task, asyncio.Task):
+            return
+        with self._persistence_lock:
+            self._pending_persistence.setdefault(task_id, set()).add(
+                persistence_task
+            )
+
+        def discard(completed_task):
+            try:
+                if completed_task.result() is not True:
+                    logger.error("MongoDB did not persist task {}.", task_id)
+            except Exception as error:
+                logger.error(
+                    "MongoDB task persistence failed for task {} ({}).",
+                    task_id,
+                    type(error).__name__,
+                )
+            with self._persistence_lock:
+                pending = self._pending_persistence.get(task_id)
+                if pending is not None:
+                    pending.discard(completed_task)
+                    if not pending:
+                        self._pending_persistence.pop(task_id, None)
+
+        persistence_task.add_done_callback(discard)
+
+    async def persist_task_now(self, task_id: str) -> bool:
+        """Persist the current sanitized task state and report database failure."""
+        current_loop = asyncio.get_running_loop()
+        with self._persistence_lock:
+            pending = tuple(self._pending_persistence.get(task_id, ()))
+
+        pending_in_loop = [
+            task for task in pending
+            if task.get_loop() is current_loop and not task.done()
+        ]
+        if any(
+            task.get_loop() is not current_loop and not task.done()
+            for task in pending
+        ):
+            logger.error(
+                "Cannot persist task {} while a prior update is pending on another event loop.",
+                task_id,
+            )
+            return False
+        if pending_in_loop:
+            await asyncio.gather(*pending_in_loop, return_exceptions=True)
+
+        task = self.tasks.get(task_id)
+        if task is None:
+            logger.error("Cannot persist missing task {}.", task_id)
+            return False
+        try:
+            snapshot = serialize_task_for_persistence(task)
+        except Exception as error:
+            logger.error(
+                "Refusing to persist task {} ({}).",
+                task_id,
+                type(error).__name__,
+            )
+            return False
+
+        stored = await self._store_task_snapshot(snapshot)
+        if not stored:
+            logger.error("MongoDB did not persist task {}.", task_id)
+            return False
+        if task.get("status") == "awaiting_push_confirmation":
+            task["_confirmation_persisted"] = True
+        return True
+
+    def claim_push_confirmation(self, task_id: str, action: str) -> str:
+        if action not in {"confirm", "cancel"}:
+            raise ValueError("Invalid push confirmation action.")
+        with self._confirmation_lock:
+            task = self.tasks.get(task_id)
+            if task is None:
+                return "missing"
+            claimed_action = task.get("_push_confirmation_action")
+            if claimed_action:
+                if claimed_action != action:
+                    return "conflict"
+                return (
+                    "already_completed"
+                    if task.get("_push_confirmation_completed") is True
+                    else "already_claimed"
+                )
+            if task.get("status") != "awaiting_push_confirmation":
+                return "not_awaiting"
+            if task.get("_confirmation_persisted") is False:
+                return "not_persisted"
+            task["_push_confirmation_action"] = action
+            return "claimed"
+
+    def release_push_confirmation(self, task_id: str, action: str) -> None:
+        with self._confirmation_lock:
+            task = self.tasks.get(task_id)
+            if task and task.get("_push_confirmation_action") == action:
+                task.pop("_push_confirmation_action", None)
+                task.pop("_push_confirmation_completed", None)
+
+    def complete_push_confirmation(self, task_id: str, action: str) -> None:
+        with self._confirmation_lock:
+            task = self.tasks.get(task_id)
+            if task and task.get("_push_confirmation_action") == action:
+                task["_push_confirmation_completed"] = True
 
     def set_generated_auto_fix(self, task_id: str, auto_fix: Any) -> bool:
         """Retain generated patch content only in this process for manual application."""

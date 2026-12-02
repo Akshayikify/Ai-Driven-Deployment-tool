@@ -1601,6 +1601,9 @@ async def deploy_to_minikube(
                 "[Local Build Fallback] GHCR pull unavailable. "
                 "Cloning repo and building image inside Minikube's Docker daemon..."
             )
+            build_tmp = None
+            build_svc = None
+            workspace = None
             try:
                 import tempfile as _tempfile
                 from app.services.repository import RepositoryService
@@ -1608,11 +1611,21 @@ async def deploy_to_minikube(
                 repo_url = f"https://github.com/{owner}/{repo}.git"
                 build_tmp = _tempfile.mkdtemp(prefix="minikube_build_")
                 build_svc = RepositoryService(base_temp_dir=build_tmp)
-                workspace = build_svc.clone_repository(repo_url, branch="main", token=token)
+                workspace = build_svc.clone_repository(
+                    repo_url,
+                    branch="main",
+                    token=token,
+                    owner_id=task_id,
+                )
 
                 if not workspace:
                     # Try 'master' branch as fallback
-                    workspace = build_svc.clone_repository(repo_url, branch="master", token=token)
+                    workspace = build_svc.clone_repository(
+                        repo_url,
+                        branch="master",
+                        token=token,
+                        owner_id=task_id,
+                    )
 
                 if workspace and os.path.exists(os.path.join(workspace, "Dockerfile")):
                     logger.info(f"Building image {ghcr_image} with 'minikube image build'...")
@@ -1636,16 +1649,25 @@ async def deploy_to_minikube(
                         "[Local Build Fallback] Could not clone repo or Dockerfile missing. "
                         "Will rely on imagePullSecret inside Minikube."
                     )
-
-                # Clean up the temporary build workspace
-                try:
-                    import shutil as _shutil
-                    _shutil.rmtree(build_tmp, ignore_errors=True)
-                except Exception:
-                    pass
-
             except Exception as build_exc:
-                logger.warning(f"[Local Build Fallback] Unexpected error: {build_exc}. Proceeding with imagePullSecret.")
+                logger.warning(
+                    "[Local Build Fallback] Unexpected error ({}). Proceeding with imagePullSecret.",
+                    type(build_exc).__name__,
+                )
+            finally:
+                if build_tmp:
+                    try:
+                        if build_svc and workspace:
+                            build_svc.cleanup_workspace(workspace, owner_id=task_id)
+                        os.rmdir(build_tmp)
+                    except Exception as cleanup_error:
+                        logger.critical(
+                            "[Local Build Fallback] Temporary workspace cleanup failed ({}).",
+                            type(cleanup_error).__name__,
+                        )
+                        raise RuntimeError(
+                            "Unable to clean the local build workspace."
+                        ) from None
 
         # 1. Generate manifests
         task_manager.update_task(task_id, "creating_deployment")

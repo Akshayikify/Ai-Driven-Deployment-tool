@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
@@ -961,18 +962,43 @@ class TestDeploymentIdentityAndOwnership(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmation_schedules_resume_with_persisted_identity(self):
         from app.api.v1.endpoints.analyze import confirm_push
+        from app.services.repository import RepositoryService
 
+        workspace_id = "a" * 32
+        workspace_temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace_temp_dir.cleanup)
+        repository_service = RepositoryService(workspace_temp_dir.name)
+        workspace = Path(workspace_temp_dir.name) / f"workspace-{workspace_id}"
+        workspace.mkdir()
+        (workspace / ".git").mkdir()
+        repository_service._write_workspace_owner(
+            str(workspace),
+            "identity-confirm",
+        )
         task_manager.tasks["identity-confirm"] = {
             "id": "identity-confirm",
             "status": "awaiting_push_confirmation",
             "user_id": "user_alice",
             "app_id": "server-generated-app-id",
             "repo_url": "https://github.com/example/sample-app",
+            "workspace_id": workspace_id,
+            "_workspace": str(workspace),
+            "_confirmation_persisted": True,
         }
         try:
-            with patch(
-                "app.api.v1.endpoints.analyze.fetch_github_token",
-                new=AsyncMock(return_value="test-only-github-token"),
+            with (
+                patch(
+                    "app.api.v1.endpoints.analyze.repo_service",
+                    repository_service,
+                ),
+                patch(
+                    "app.db.mongodb.db.claim_push_confirmation",
+                    new=AsyncMock(return_value=True),
+                ),
+                patch(
+                    "app.api.v1.endpoints.analyze.fetch_github_token",
+                    new=AsyncMock(return_value="test-only-github-token"),
+                ),
             ):
                 background_tasks = BackgroundTasks()
                 await confirm_push(
@@ -982,11 +1008,15 @@ class TestDeploymentIdentityAndOwnership(unittest.IsolatedAsyncioTestCase):
                     is_admin=False,
                 )
             scheduled = background_tasks.tasks[0]
-            self.assertEqual(scheduled.args, (
-                "identity-confirm",
-                "server-generated-app-id",
-                "user_alice",
-            ))
+            self.assertEqual(
+                scheduled.args[:3],
+                (
+                    "identity-confirm",
+                    "server-generated-app-id",
+                    "user_alice",
+                ),
+            )
+            self.assertRegex(scheduled.args[3], r"^[0-9a-f]{32}$")
         finally:
             task_manager.tasks.pop("identity-confirm", None)
 
