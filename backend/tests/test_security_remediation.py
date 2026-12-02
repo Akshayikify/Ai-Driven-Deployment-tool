@@ -1317,7 +1317,7 @@ class TestMinikubeOwnershipEnforcement(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(os.path.exists(os.path.dirname(temporary_paths[0])))
         self.assertRegex(
             os.path.basename(temporary_paths[0]),
-            r"credential-[a-z0-9]+\.json",
+            r"^credential-[a-z0-9_]+\.json$",
         )
         self.assertRegex(
             os.path.basename(os.path.dirname(temporary_paths[0])),
