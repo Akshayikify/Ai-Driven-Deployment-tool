@@ -12,7 +12,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
-from fastapi import BackgroundTasks, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.testclient import TestClient
 from jose import jwt
 from pydantic import ValidationError
 from pymongo.errors import DuplicateKeyError
@@ -1321,7 +1323,7 @@ class TestMinikubeOwnershipEnforcement(unittest.IsolatedAsyncioTestCase):
         )
         self.assertRegex(
             os.path.basename(os.path.dirname(temporary_paths[0])),
-            r"autodeploy-ghcr-[a-z0-9]+",
+            r"autodeploy-ghcr-[a-z0-9_]+",
         )
         self.assertEqual(run_command.await_count, 3)
         for command_call in run_command.await_args_list:
@@ -1917,6 +1919,29 @@ class TestMinikubeOwnershipEnforcement(unittest.IsolatedAsyncioTestCase):
 
 
 class TestProductionConfiguration(unittest.TestCase):
+    @staticmethod
+    def _production_cors_client():
+        config = _valid_production_settings(
+            CORS_ORIGINS=[
+                "https://ai-driven-deployment-tool.vercel.app",
+                "https://app.autodeployai.me",
+            ]
+        )
+        app = FastAPI()
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=config.CORS_ORIGINS,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["*"],
+        )
+
+        @app.get("/cors-probe")
+        def cors_probe():
+            return {"ok": True}
+
+        return TestClient(app)
+
     def test_unknown_environment_is_rejected(self):
         with self.assertRaises(ValidationError):
             Settings(_env_file=None, ENVIRONMENT="prod")
@@ -2053,6 +2078,44 @@ class TestProductionConfiguration(unittest.TestCase):
                 "https://ci-frontend.example.invalid",
             ],
         )
+
+    def test_production_cors_preflight_accepts_both_frontend_origins(self):
+        with self._production_cors_client() as client:
+            for origin in (
+                "https://app.autodeployai.me",
+                "https://ai-driven-deployment-tool.vercel.app",
+            ):
+                with self.subTest(origin=origin):
+                    response = client.options(
+                        "/cors-probe",
+                        headers={
+                            "Origin": origin,
+                            "Access-Control-Request-Method": "POST",
+                        },
+                    )
+
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(
+                        response.headers["access-control-allow-origin"],
+                        origin,
+                    )
+                    self.assertEqual(
+                        response.headers["access-control-allow-credentials"],
+                        "true",
+                    )
+
+    def test_production_cors_preflight_rejects_unrelated_origin(self):
+        with self._production_cors_client() as client:
+            response = client.options(
+                "/cors-probe",
+                headers={
+                    "Origin": "https://unrelated.example.invalid",
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn("access-control-allow-origin", response.headers)
 
 
 class TestK3sNamespaceIsolation(unittest.IsolatedAsyncioTestCase):
