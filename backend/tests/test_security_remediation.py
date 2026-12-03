@@ -1323,7 +1323,7 @@ class TestMinikubeOwnershipEnforcement(unittest.IsolatedAsyncioTestCase):
         )
         self.assertRegex(
             os.path.basename(os.path.dirname(temporary_paths[0])),
-            r"autodeploy-ghcr-[a-z0-9]+",
+            r"autodeploy-ghcr-[a-z0-9_]+",
         )
         self.assertEqual(run_command.await_count, 3)
         for command_call in run_command.await_args_list:
